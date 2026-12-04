@@ -55,10 +55,8 @@ func Load(path string) (*Config, error) {
 		if asset == "" {
 			return nil, fmt.Errorf("ratios 中存在空的资产名称")
 		}
-		if asset == quoteAsset {
-			return nil, fmt.Errorf("ratios 不能包含计价资产 %s", quoteAsset)
-		}
-		if strings.HasSuffix(asset, quoteAsset) {
+		// USDT 作为现金资产参与比例; 其它资产必须填基础资产而非交易对。
+		if asset != quoteAsset && strings.HasSuffix(asset, quoteAsset) {
 			return nil, fmt.Errorf("ratios 请填写基础资产(如 BTC), 而不是交易对 %s", asset)
 		}
 		if weight <= 0 {

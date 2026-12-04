@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目说明
 
-币安现货组合再平衡机器人。按配置文件中的目标权重，默认在每月 2 号 00:00 UTC 执行一次再平衡：先卖出超配资产，再用卖出所得买入低配资产。所有交易走 `<基础资产>USDT` 交易对、市价单，下单前查询订单薄深度限制滑点。使用真实资金，没有 dry-run。
+币安现货组合再平衡机器人。按配置文件中的目标权重，默认在每月 2 号 00:00 UTC 执行一次再平衡：先卖出超配资产，再用卖出所得买入低配资产。USDT 可作为现金资产参与比例。所有交易走 `<基础资产>USDT` 交易对、市价单，下单前查询订单薄深度限制滑点。使用真实资金，没有 dry-run。
 
 ## 常用命令
 
@@ -24,13 +24,13 @@ go vet ./...
 ## 架构
 
 - [main.go](main.go) — 读取配置、创建客户端，按 `-once` 选择立即执行一次或注册 cron。cron 固定 UTC 时区；默认 `0 0 2 * *` 即每月 2 号 00:00。`SkipIfStillRunning` 防止上一轮未结束时重入。
-- [config/](config/) — 运行时读取 JSON（非 embed）。校验 `max_slippage ∈ (0,1)`、`ratios` 非空且每个权重 > 0；资产名统一转大写；`ratios` 填基础资产（如 `BTC`），不接受 `USDT` 或交易对。`schedule` 是 cron 表达式。
+- [config/](config/) — 运行时读取 JSON（非 embed）。校验 `max_slippage ∈ (0,1)`、`ratios` 非空且每个权重 > 0；资产名统一转大写；`ratios` 填基础资产（如 `BTC`），可包含 `USDT`（作为现金资产按 1:1 计价）；不接受形如 `BTCUSDT` 的交易对。`schedule` 是 cron 表达式。
 - [spot/rebalance.go](spot/rebalance.go) — 再平衡主流程：
   1. 拉取 exchangeInfo、买一/卖一价、账户余额；
-  2. 用中间价 `(bid+ask)/2` 计算各配置资产当前价值，`ratios` 按总和归一化得到目标价值；
+  2. 用中间价 `(bid+ask)/2` 计算各配置资产当前价值（配置了 USDT 时按 1:1 计入组合总值），`ratios` 按总和（含 USDT 权重）归一化得到目标价值；
   3. 生成卖出/买入计划（超配卖出，低配买入）；
   4. **先顺序执行全部卖出**；
-  5. 重新查询 USDT 余额，买入预算 = 卖出后 USDT − 卖出前 USDT（只花本轮新增资金），且不超过买入总缺口；
+  5. 重新查询 USDT 余额计算买入预算：配置了 USDT 时，预算 = max(0, 卖出后 USDT 总额 − USDT 目标价值)，且不超过可用 USDT 与买入总缺口；未配置 USDT 时只花本轮卖出新增的 USDT；
   6. 按各资产缺口比例分配预算并买入。
 - 滑点保护：每笔下单前调用 `/api/v3/depth`（`limit=depth_limit`）。卖单只累计价格 ≥ 最佳买价 × (1−`max_slippage`) 的买盘深度；买单只累计价格 ≤ 最佳卖价 × (1+`max_slippage`) 的卖盘深度。超出可成交深度部分自动截断；截断后低于 `minQty` / `minNotional` 则跳过该笔。
 - 交易所规则：数量约束优先取 `MARKET_LOT_SIZE`（缺失时用 `LOT_SIZE`）的 `stepSize`/`minQty`/`maxQty`；`minNotional` 取 `NOTIONAL`/`MIN_NOTIONAL` 中较大值；冻结余额计入估值但不能卖出；买入在 `quoteOrderQtyMarketAllowed` 为 true 时用 `quoteOrderQty`，否则按数量下单。

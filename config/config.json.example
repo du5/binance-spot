@@ -4,7 +4,8 @@
     "depth_limit": 500,
     "ratios": {
         "BTC": 40,
-        "ETH": 30,
-        "SOL": 30
+        "ETH": 25,
+        "SOL": 20,
+        "USDT": 15
     }
 }

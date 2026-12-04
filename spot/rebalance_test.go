@@ -14,16 +14,24 @@ import (
 )
 
 func TestBuildPlans(t *testing.T) {
-	positions := []*assetPosition{
-		{asset: "BNB", symbol: "BNBUSDT", ratio: 15, free: 30, bid: 1, ask: 1},
-		{asset: "SOL", symbol: "SOLUSDT", ratio: 15, free: 10, bid: 1, ask: 1},
-		{asset: "BTC", symbol: "BTCUSDT", ratio: 35, free: 30, bid: 1, ask: 1},
-		{asset: "ETH", symbol: "ETHUSDT", ratio: 25, free: 20, bid: 1, ask: 1},
+	snapshot := &portfolioSnapshot{
+		positions: []*assetPosition{
+			{asset: "BNB", symbol: "BNBUSDT", ratio: 15, free: 30, bid: 1, ask: 1},
+			{asset: "SOL", symbol: "SOLUSDT", ratio: 15, free: 10, bid: 1, ask: 1},
+			{asset: "BTC", symbol: "BTCUSDT", ratio: 35, free: 30, bid: 1, ask: 1},
+			{asset: "ETH", symbol: "ETHUSDT", ratio: 25, free: 20, bid: 1, ask: 1},
+		},
 	}
 
-	sells, buys, total := buildPlans(positions)
+	sells, buys, total, targetUsdtValue, weightTotal := buildPlans(snapshot)
 	if total != 90 {
 		t.Fatalf("total = %v, want 90", total)
+	}
+	if targetUsdtValue != 0 {
+		t.Fatalf("targetUsdtValue = %v, want 0 when USDT is not configured", targetUsdtValue)
+	}
+	if weightTotal != 90 {
+		t.Fatalf("weightTotal = %v, want 90", weightTotal)
 	}
 	if len(sells) != 1 || sells[0].position.asset != "BNB" || sells[0].quoteAmount != 15 {
 		t.Fatalf("sells = %#v, want only BNB 15", sells)
@@ -36,6 +44,27 @@ func TestBuildPlans(t *testing.T) {
 		if buy.quoteAmount != wantBuys[buy.position.asset] {
 			t.Errorf("buy %s = %v, want %v", buy.position.asset, buy.quoteAmount, wantBuys[buy.position.asset])
 		}
+	}
+}
+
+func TestBuildPlansIncludesUSDT(t *testing.T) {
+	snapshot := &portfolioSnapshot{
+		positions: []*assetPosition{
+			{asset: "BTC", symbol: "BTCUSDT", ratio: 40, free: 30, bid: 1, ask: 1},
+		},
+		usdtFree:  70,
+		usdtRatio: 60,
+	}
+
+	sells, buys, total, targetUsdtValue, weightTotal := buildPlans(snapshot)
+	if total != 100 || weightTotal != 100 || targetUsdtValue != 60 {
+		t.Fatalf("total/weight/targetUsdt = %v/%v/%v, want 100/100/60", total, weightTotal, targetUsdtValue)
+	}
+	if len(sells) != 0 {
+		t.Fatalf("sells = %#v, want none when USDT is overweight", sells)
+	}
+	if len(buys) != 1 || buys[0].position.asset != "BTC" || buys[0].quoteAmount != 10 {
+		t.Fatalf("buys = %#v, want BTC 10 funded by excess USDT", buys)
 	}
 }
 
@@ -174,5 +203,67 @@ func TestRebalanceSellsBeforeBuying(t *testing.T) {
 		if strings.Contains(order, "DOGE") {
 			t.Fatalf("orders = %v, unconfigured DOGE should be ignored", orders)
 		}
+	}
+}
+
+func TestRebalanceSpendsExcessUSDT(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		orders        []string
+		quoteOrderQty string
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/exchangeInfo":
+			fmt.Fprint(w, `{"timezone":"UTC","serverTime":1,"symbols":[
+				{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]}
+			]}`)
+		case "/api/v3/ticker/bookTicker":
+			fmt.Fprint(w, `[{"symbol":"BTCUSDT","bidPrice":"1","askPrice":"1"}]`)
+		case "/api/v3/depth":
+			fmt.Fprint(w, `{"lastUpdateId":1,"bids":[["1","1000000"]],"asks":[["1","1000000"]]}`)
+		case "/api/v3/account":
+			fmt.Fprint(w, `{"balances":[
+				{"asset":"BTC","free":"30","locked":"0"},
+				{"asset":"USDT","free":"70","locked":"0"}
+			]}`)
+		case "/api/v3/order":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse order form: %v", err)
+				return
+			}
+			mu.Lock()
+			orders = append(orders, r.Form.Get("side")+" "+r.Form.Get("symbol"))
+			quoteOrderQty = r.Form.Get("quoteOrderQty")
+			mu.Unlock()
+			fmt.Fprintf(w, `{"symbol":"%s","orderId":1,"status":"FILLED","executedQty":"10","cummulativeQuoteQty":"10"}`, r.Form.Get("symbol"))
+		default:
+			http.Error(w, "unexpected endpoint", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := binance.NewClient("test", "test")
+	client.BaseURL = server.URL
+	client.HTTPClient = server.Client()
+	spotClient := &Spot{Client: client}
+
+	err := spotClient.Rebalance(context.Background(), map[string]float64{
+		"BTC":  40,
+		"USDT": 60,
+	}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100})
+	if err != nil {
+		t.Fatalf("Rebalance: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(orders) != 1 || orders[0] != "BUY BTCUSDT" {
+		t.Fatalf("orders = %v, want only BUY BTCUSDT", orders)
+	}
+	if quoteOrderQty != "10.00000000" {
+		t.Fatalf("quoteOrderQty = %q, want 10.00000000", quoteOrderQty)
 	}
 }

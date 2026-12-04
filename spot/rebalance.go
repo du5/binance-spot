@@ -53,6 +53,13 @@ type tradePlan struct {
 	quoteAmount float64
 }
 
+type portfolioSnapshot struct {
+	positions  []*assetPosition
+	usdtFree   float64
+	usdtLocked float64
+	usdtRatio  float64
+}
+
 // Rebalance 按给定比例调整组合: 先卖出超配资产, 再用卖出所得买入低配资产。
 // ratios 是基础资产到目标权重的映射, 权重按总和归一化处理。
 func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts RebalanceOptions) error {
@@ -66,42 +73,63 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 		opts.DepthLimit = 500
 	}
 
-	positions, usdtBefore, err := s.loadPositions(ctx, ratios)
+	snapshot, err := s.loadPortfolio(ctx, ratios)
 	if err != nil {
 		return err
 	}
 
-	sells, buys, totalValue := buildPlans(positions)
+	sells, buys, totalValue, targetUsdtValue, weightTotal := buildPlans(snapshot)
 	if totalValue <= 0 {
 		log.Printf("跳过再平衡: 配置的资产当前没有价值")
 		return nil
 	}
+	if len(sells) == 0 && len(buys) == 0 {
+		log.Printf("资产比例已达标, 无需交易")
+		return nil
+	}
 
-	weightTotal := totalRatio(positions)
-	log.Printf("开始再平衡: 配置资产总价值 %.2f %s (USDT 除外)", totalValue, quoteAsset)
-	for _, position := range positions {
+	log.Printf("开始再平衡: 组合总价值 %.2f %s", totalValue, quoteAsset)
+	for _, position := range snapshot.positions {
 		currentValue := (position.free + position.locked) * position.midPrice()
 		log.Printf("持仓 %s: 价值 %.2f %s, 当前占比 %.2f%%, 目标占比 %.2f%%",
 			position.asset, currentValue, quoteAsset,
 			currentValue/totalValue*100, position.ratio/weightTotal*100)
 	}
+	if snapshot.usdtRatio > 0 {
+		usdtValue := snapshot.usdtFree + snapshot.usdtLocked
+		log.Printf("持仓 %s: 价值 %.2f %s, 当前占比 %.2f%%, 目标占比 %.2f%%",
+			quoteAsset, usdtValue, quoteAsset,
+			usdtValue/totalValue*100, snapshot.usdtRatio/weightTotal*100)
+	}
 
-	// 必须先完成全部卖出, 确保买入资金来自卖出所得。
+	// 必须先完成全部卖出, 用卖出所得补足低配资产和 USDT 目标。
 	for _, plan := range sells {
 		s.executeSell(ctx, plan, opts)
 	}
 
-	usdtAfter, err := s.getFreeBalance(ctx, quoteAsset)
+	usdtFreeAfter, err := s.getFreeBalance(ctx, quoteAsset)
 	if err != nil {
 		return fmt.Errorf("卖出后查询 %s 余额失败: %w", quoteAsset, err)
 	}
-	buyBudget := math.Max(0, usdtAfter-usdtBefore)
+
+	var buyBudget float64
+	if snapshot.usdtRatio > 0 {
+		// USDT 也参与比例: 只使用超出目标 USDT 价值的部分, 且不能动用冻结余额。
+		usdtTotalAfter := usdtFreeAfter + snapshot.usdtLocked
+		buyBudget = math.Max(0, usdtTotalAfter-targetUsdtValue)
+		if buyBudget > usdtFreeAfter {
+			buyBudget = usdtFreeAfter
+		}
+	} else {
+		// 未配置 USDT 时保持旧语义: 只使用本轮卖出新增的 USDT。
+		buyBudget = math.Max(0, usdtFreeAfter-snapshot.usdtFree)
+	}
 	totalBuyNeed := totalQuote(buys)
 	if buyBudget > totalBuyNeed {
 		buyBudget = totalBuyNeed
 	}
 	if buyBudget <= 0 || totalBuyNeed <= 0 {
-		log.Printf("卖出阶段结束: 没有可用于买入的新增 %s", quoteAsset)
+		log.Printf("卖出阶段结束: 没有可用于买入的 %s 预算", quoteAsset)
 		return nil
 	}
 
@@ -114,17 +142,45 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 	return nil
 }
 
-// loadPositions 拉取交易规则、行情、余额, 只加载配置中声明的资产。
-func (s *Spot) loadPositions(ctx context.Context, ratios map[string]float64) ([]*assetPosition, float64, error) {
+// loadPortfolio 拉取交易规则、行情与余额。USDT 作为现金资产单独处理, 不计入 positions。
+func (s *Spot) loadPortfolio(ctx context.Context, ratios map[string]float64) (*portfolioSnapshot, error) {
 	if len(ratios) == 0 {
-		return nil, 0, fmt.Errorf("没有配置任何资产比例")
+		return nil, fmt.Errorf("没有配置任何资产比例")
 	}
 
-	assets := make([]string, 0, len(ratios))
+	snapshot := &portfolioSnapshot{}
+	cryptoRatios := make(map[string]float64, len(ratios))
 	for asset, ratio := range ratios {
 		if ratio <= 0 {
-			return nil, 0, fmt.Errorf("%s 的目标比例必须大于 0", asset)
+			return nil, fmt.Errorf("%s 的目标比例必须大于 0", asset)
 		}
+		if strings.EqualFold(asset, quoteAsset) {
+			snapshot.usdtRatio = ratio
+			continue
+		}
+		cryptoRatios[asset] = ratio
+	}
+
+	balances, err := s.getBalances(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.usdtFree, err = parseNonNegativeFloat(balances[quoteAsset].Free)
+	if err != nil {
+		return nil, fmt.Errorf("解析 %s 可用余额失败: %w", quoteAsset, err)
+	}
+	snapshot.usdtLocked, err = parseNonNegativeFloat(balances[quoteAsset].Locked)
+	if err != nil {
+		return nil, fmt.Errorf("解析 %s 冻结余额失败: %w", quoteAsset, err)
+	}
+
+	// 只配置了 USDT 时没有可交易资产。
+	if len(cryptoRatios) == 0 {
+		return snapshot, nil
+	}
+
+	assets := make([]string, 0, len(cryptoRatios))
+	for asset := range cryptoRatios {
 		assets = append(assets, asset)
 	}
 	sort.Strings(assets)
@@ -139,7 +195,7 @@ func (s *Spot) loadPositions(ctx context.Context, ratios map[string]float64) ([]
 
 	exchangeInfo, err := s.NewExchangeInfoService().Symbols(symbols...).Do(ctx)
 	if err != nil {
-		return nil, 0, fmt.Errorf("获取交易对信息失败: %w", err)
+		return nil, fmt.Errorf("获取交易对信息失败: %w", err)
 	}
 
 	positions := make(map[string]*assetPosition, len(assets))
@@ -149,34 +205,46 @@ func (s *Spot) loadPositions(ctx context.Context, ratios map[string]float64) ([]
 			continue
 		}
 		if symbol.QuoteAsset != quoteAsset {
-			return nil, 0, fmt.Errorf("%s 的计价资产为 %s, 需要 %s", symbol.Symbol, symbol.QuoteAsset, quoteAsset)
+			return nil, fmt.Errorf("%s 的计价资产为 %s, 需要 %s", symbol.Symbol, symbol.QuoteAsset, quoteAsset)
 		}
 		if !strings.EqualFold(symbol.BaseAsset, asset) {
-			return nil, 0, fmt.Errorf("%s 的基础资产为 %s, 与配置的 %s 不一致", symbol.Symbol, symbol.BaseAsset, asset)
+			return nil, fmt.Errorf("%s 的基础资产为 %s, 与配置的 %s 不一致", symbol.Symbol, symbol.BaseAsset, asset)
 		}
 
 		position := &assetPosition{
 			asset:                      asset,
 			symbol:                     symbol.Symbol,
-			ratio:                      ratios[asset],
+			ratio:                      cryptoRatios[asset],
 			quotePrecision:             symbol.QuoteAssetPrecision,
 			quoteOrderQtyMarketAllowed: symbol.QuoteOrderQtyMarketAllowed,
 		}
 		applyFilters(position, symbol.Filters)
 		if position.stepSize <= 0 {
-			return nil, 0, fmt.Errorf("%s 缺少可用的数量步进 stepSize", symbol.Symbol)
+			return nil, fmt.Errorf("%s 缺少可用的数量步进 stepSize", symbol.Symbol)
 		}
 		positions[asset] = position
 	}
 	for _, asset := range assets {
 		if positions[asset] == nil {
-			return nil, 0, fmt.Errorf("交易所未返回交易对 %s%s", asset, quoteAsset)
+			return nil, fmt.Errorf("交易所未返回交易对 %s%s", asset, quoteAsset)
+		}
+	}
+
+	for _, position := range positions {
+		balance := balances[position.asset]
+		position.free, err = parseNonNegativeFloat(balance.Free)
+		if err != nil {
+			return nil, fmt.Errorf("解析 %s 可用余额失败: %w", position.asset, err)
+		}
+		position.locked, err = parseNonNegativeFloat(balance.Locked)
+		if err != nil {
+			return nil, fmt.Errorf("解析 %s 冻结余额失败: %w", position.asset, err)
 		}
 	}
 
 	tickers, err := s.NewListBookTickersService().Symbols(symbols...).Do(ctx)
 	if err != nil {
-		return nil, 0, fmt.Errorf("获取买一卖一价失败: %w", err)
+		return nil, fmt.Errorf("获取买一卖一价失败: %w", err)
 	}
 	for _, ticker := range tickers {
 		position, ok := positions[symbolToAsset[ticker.Symbol]]
@@ -185,40 +253,20 @@ func (s *Spot) loadPositions(ctx context.Context, ratios map[string]float64) ([]
 		}
 		position.bid, err = parsePositiveFloat(ticker.BidPrice)
 		if err != nil {
-			return nil, 0, fmt.Errorf("解析 %s 买一价失败: %w", ticker.Symbol, err)
+			return nil, fmt.Errorf("解析 %s 买一价失败: %w", ticker.Symbol, err)
 		}
 		position.ask, err = parsePositiveFloat(ticker.AskPrice)
 		if err != nil {
-			return nil, 0, fmt.Errorf("解析 %s 卖一价失败: %w", ticker.Symbol, err)
+			return nil, fmt.Errorf("解析 %s 卖一价失败: %w", ticker.Symbol, err)
 		}
-	}
-
-	balances, err := s.getBalances(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	for _, position := range positions {
-		balance := balances[position.asset]
-		position.free, err = parseNonNegativeFloat(balance.Free)
-		if err != nil {
-			return nil, 0, fmt.Errorf("解析 %s 可用余额失败: %w", position.asset, err)
-		}
-		position.locked, err = parseNonNegativeFloat(balance.Locked)
-		if err != nil {
-			return nil, 0, fmt.Errorf("解析 %s 冻结余额失败: %w", position.asset, err)
-		}
-	}
-
-	usdtFree, err := parseNonNegativeFloat(balances[quoteAsset].Free)
-	if err != nil {
-		return nil, 0, fmt.Errorf("解析 %s 可用余额失败: %w", quoteAsset, err)
 	}
 
 	ordered := make([]*assetPosition, len(assets))
 	for i, asset := range assets {
 		ordered[i] = positions[asset]
 	}
-	return ordered, usdtFree, nil
+	snapshot.positions = ordered
+	return snapshot, nil
 }
 
 // applyFilters 从交易所过滤器中提取数量步进、最小下单量和最小名义价值。
@@ -271,16 +319,21 @@ func (s *Spot) getFreeBalance(ctx context.Context, asset string) (float64, error
 }
 
 // buildPlans 计算每个资产相对目标权重的偏离: 超配卖出, 低配买入。
-func buildPlans(positions []*assetPosition) (sells, buys []tradePlan, totalValue float64) {
-	weightTotal := totalRatio(positions)
-	for _, position := range positions {
+// USDT 参与估值和目标占比, 但不产生交易计划, 只用于计算买入预算。
+func buildPlans(snapshot *portfolioSnapshot) (sells, buys []tradePlan, totalValue, targetUsdtValue, weightTotal float64) {
+	weightTotal = totalRatio(snapshot.positions) + snapshot.usdtRatio
+	for _, position := range snapshot.positions {
 		totalValue += (position.free + position.locked) * position.midPrice()
 	}
+	// 只有 USDT 参与比例时才计入组合总值; 未配置时保持旧语义。
+	if snapshot.usdtRatio > 0 {
+		totalValue += snapshot.usdtFree + snapshot.usdtLocked
+	}
 	if totalValue <= 0 || weightTotal <= 0 {
-		return nil, nil, totalValue
+		return nil, nil, totalValue, 0, weightTotal
 	}
 
-	for _, position := range positions {
+	for _, position := range snapshot.positions {
 		currentValue := (position.free + position.locked) * position.midPrice()
 		targetValue := totalValue * position.ratio / weightTotal
 		difference := currentValue - targetValue
@@ -291,7 +344,8 @@ func buildPlans(positions []*assetPosition) (sells, buys []tradePlan, totalValue
 			buys = append(buys, tradePlan{position: position, quoteAmount: -difference})
 		}
 	}
-	return sells, buys, totalValue
+	targetUsdtValue = totalValue * snapshot.usdtRatio / weightTotal
+	return sells, buys, totalValue, targetUsdtValue, weightTotal
 }
 
 // executeSell 在允许滑点内尽量卖出计划金额对应的数量。

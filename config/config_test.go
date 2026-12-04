@@ -33,6 +33,18 @@ func TestLoadAppliesDefaultsAndNormalizesAssets(t *testing.T) {
 	}
 }
 
+func TestLoadAllowsUSDTInRatios(t *testing.T) {
+	path := writeConfig(t, `{"max_slippage": 0.005, "ratios": {"btc": 40, "usdt": 60}}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Ratios["BTC"] != 40 || cfg.Ratios["USDT"] != 60 {
+		t.Errorf("Ratios = %#v, want BTC=40 USDT=60", cfg.Ratios)
+	}
+}
+
 func TestLoadRejectsInvalidInput(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -41,7 +53,6 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 		{"missing slippage", `{"ratios": {"BTC": 100}}`},
 		{"empty ratios", `{"max_slippage": 0.005, "ratios": {}}`},
 		{"non-positive ratio", `{"max_slippage": 0.005, "ratios": {"BTC": 0}}`},
-		{"quote asset in ratios", `{"max_slippage": 0.005, "ratios": {"USDT": 100}}`},
 		{"symbol instead of asset", `{"max_slippage": 0.005, "ratios": {"BTCUSDT": 100}}`},
 	}
 	for _, tt := range tests {
