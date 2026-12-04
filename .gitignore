@@ -6,3 +6,4 @@ config.json
 *.db
 *.db-wal
 *.db-shm
+ed25519-*.pem

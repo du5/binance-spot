@@ -17,12 +17,20 @@ go test ./...
 go test ./spot -run TestRebalanceSellsBeforeBuying -v   # 运行单个测试
 go vet ./...
 
+# 生成 Ed25519 API 密钥对 (私钥写入 ed25519-private.pem, 公钥粘贴到币安)
+go run ./cmd/ed25519keygen
+
 # 清仓: 把所有可用资产卖出为 USDT (独立命令, 会真实下单)
 go run ./cmd/liquidate -dry-run    # 只预览将卖出的资产
 go run ./cmd/liquidate             # 执行清仓
 ```
 
-- `API_KEY` / `SECRET_KEY` 环境变量必填，`.env` 通过 `godotenv/autoload` 自动加载。
+- 密钥通过环境变量配置，`.env` 由 `godotenv/autoload` 自动加载（模板见 `.env.example`）：
+  - `API_KEY`：币安 API Key
+  - `SECRET_KEY_FILE`：Ed25519/RSA 私钥 PEM 文件路径（推荐；币安推荐 Ed25519）
+  - `SECRET_KEY`：HMAC secret 或内联 PEM 私钥
+  - `KEY_TYPE`：`ed25519` / `rsa` / `hmac`；留空时根据私钥格式自动识别
+- 生成 Ed25519 密钥：`go run ./cmd/ed25519keygen`，把输出的公钥粘贴到币安 API Key 创建页（类型选 Ed25519），私钥文件不要提交到版本库。
 - 启动时会调用钱包余额接口和服务器时间同步接口做连通性校验，失败直接退出。
 
 ## 架构
@@ -39,7 +47,7 @@ go run ./cmd/liquidate             # 执行清仓
 - 滑点保护与下单：每笔下单前获取最新订单薄（优先 WSS 20 档缓存，过期或失败回退 REST `/api/v3/depth`，`limit=depth_limit`）。卖单限价 = 最佳买价 × (1−`max_slippage`)，按 `tickSize` **向上取整**；买单限价 = 最佳卖价 × (1+`max_slippage`)，按 `tickSize` **向下取整**。只用限价内深度计算数量，以 `timeInForce=IOC` 下单，成交价不会劣于限价；IOC 未成交部分自动撤销。被截断或部分成交后等待 1 秒重新查询最新深度继续执行（买卖相同，单计划最多 60 轮）；剩余低于 `minQty` / `minNotional` 或达到轮数上限时结束，留待下次再平衡。
 - 交易所规则：统一使用限价单，数量约束取 `LOT_SIZE` 的 `stepSize`/`minQty`/`maxQty`（`MARKET_LOT_SIZE` 不再使用），价格按 `PRICE_FILTER.tickSize` 取整；`minNotional` 取 `NOTIONAL`/`MIN_NOTIONAL` 中较大值，并按限价 × 数量校验；限价单不支持 `quoteOrderQty`，买入按数量下单且数量受剩余预算约束；冻结余额计入估值但不能卖出。
 - 行情来源：再平衡开始时按交易对订阅 `<symbol>@depth20@100ms` WSS 部分深度，本地缓存最新盘口；买一/卖一与下单前深度优先用缓存，快照超过 3 秒未更新或订阅失败/超时（5 秒）则回退 REST（`depth_limit` 仅作用于回退）。`exchangeInfo`、账户余额、下单仍走 REST（无 WS 等价接口或收益不足）。订阅在本次再平衡结束后关闭，不会常驻。
-- [spot/client.go](spot/client.go) — 密钥读取、连通性校验、服务器时间同步；`tradeMu` 保证交易串行；`SetRecorder` 注入持久化记录器。
+- [spot/client.go](spot/client.go) — 密钥读取与签名类型识别（HMAC/RSA/Ed25519，初始化时设置 `Client.KeyType`）、连通性校验、服务器时间同步；`tradeMu` 保证交易串行；`SetRecorder` 注入持久化记录器。
 - [spot/market.go](spot/market.go) — 再平衡期间的 WSS 部分深度缓存（20 档、100ms），供估值与滑点检查使用。
 - [store/](store/) — SQLite 持久化（`modernc.org/sqlite`，纯 Go，无需 CGO）。每次再平衡写入 `rebalances`（汇总）、`rebalance_positions`（持仓快照）、`orders`（实际提交的订单）三张表；通过 `store.Recorder` 接口由 spot 包调用。数据库路径由 `db_path` 配置，已加入 `.gitignore`。
 - [web/](web/) — 内嵌单页看板 `index.html`（`go:embed`）。`GET /api/rebalances` 返回全部再平衡数据（含持仓与订单），`GET /` 返回看板页面。看板服务与交易共用同一进程，默认监听 `:8080`；绑定所有网卡，公网部署时应改为 `127.0.0.1:8080` 或在前置反向代理上做鉴权。
