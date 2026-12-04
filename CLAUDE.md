@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目说明
 
-币安现货组合再平衡机器人。按配置文件中的目标权重，默认在每月 2 号 00:00 UTC 执行一次再平衡：先卖出超配资产，再用卖出所得买入低配资产。USDT 可作为现金资产参与比例。所有交易走 `<基础资产>USDT` 交易对、市价单，下单前查询订单薄深度限制滑点。使用真实资金，没有 dry-run。
+币安现货组合再平衡机器人。按配置文件中的目标权重，默认在每月 2 号 00:00 UTC 执行一次再平衡：先卖出超配资产，再用卖出所得买入低配资产。USDT 可作为现金资产参与比例。所有交易走 `<基础资产>USDT` 交易对，使用 **LIMIT + IOC** 限价单（限价设在滑点边界），下单前查询订单薄深度。使用真实资金，没有 dry-run。
 
 ## 常用命令
 
@@ -32,8 +32,8 @@ go vet ./...
   4. **先顺序执行全部卖出**；
   5. 重新查询 USDT 余额计算买入预算：配置了 USDT 时，预算 = max(0, 卖出后 USDT 总额 − USDT 目标价值)，且不超过可用 USDT 与买入总缺口；未配置 USDT 时只花本轮卖出新增的 USDT；
   6. 按各资产缺口比例分配预算并买入。
-- 滑点保护：每笔下单前获取最新订单薄（优先 WSS 20 档缓存，过期或失败回退 REST `/api/v3/depth`，`limit=depth_limit`）。卖单只累计价格 ≥ 最佳买价 × (1−`max_slippage`) 的买盘深度；买单只累计价格 ≤ 最佳卖价 × (1+`max_slippage`) 的卖盘深度。超出可成交深度部分自动截断；截断后等待 1 秒重新查询最新深度，继续执行剩余部分（买卖相同，单计划最多 60 轮）。剩余低于 `minQty` / `minNotional` 或达到轮数上限时结束，留待下次再平衡。
-- 交易所规则：数量约束优先取 `MARKET_LOT_SIZE`（缺失时用 `LOT_SIZE`）的 `stepSize`/`minQty`/`maxQty`；`minNotional` 取 `NOTIONAL`/`MIN_NOTIONAL` 中较大值；冻结余额计入估值但不能卖出；买入在 `quoteOrderQtyMarketAllowed` 为 true 时用 `quoteOrderQty`，否则按数量下单。
+- 滑点保护与下单：每笔下单前获取最新订单薄（优先 WSS 20 档缓存，过期或失败回退 REST `/api/v3/depth`，`limit=depth_limit`）。卖单限价 = 最佳买价 × (1−`max_slippage`)，按 `tickSize` **向上取整**；买单限价 = 最佳卖价 × (1+`max_slippage`)，按 `tickSize` **向下取整**。只用限价内深度计算数量，以 `timeInForce=IOC` 下单，成交价不会劣于限价；IOC 未成交部分自动撤销。被截断或部分成交后等待 1 秒重新查询最新深度继续执行（买卖相同，单计划最多 60 轮）；剩余低于 `minQty` / `minNotional` 或达到轮数上限时结束，留待下次再平衡。
+- 交易所规则：统一使用限价单，数量约束取 `LOT_SIZE` 的 `stepSize`/`minQty`/`maxQty`（`MARKET_LOT_SIZE` 不再使用），价格按 `PRICE_FILTER.tickSize` 取整；`minNotional` 取 `NOTIONAL`/`MIN_NOTIONAL` 中较大值，并按限价 × 数量校验；限价单不支持 `quoteOrderQty`，买入按数量下单且数量受剩余预算约束；冻结余额计入估值但不能卖出。
 - 行情来源：再平衡开始时按交易对订阅 `<symbol>@depth20@100ms` WSS 部分深度，本地缓存最新盘口；买一/卖一与下单前深度优先用缓存，快照超过 3 秒未更新或订阅失败/超时（5 秒）则回退 REST（`depth_limit` 仅作用于回退）。`exchangeInfo`、账户余额、下单仍走 REST（无 WS 等价接口或收益不足）。订阅在本次再平衡结束后关闭，不会常驻。
 - [spot/client.go](spot/client.go) — 密钥读取、连通性校验、服务器时间同步；`tradeMu` 保证交易串行。
 - [spot/market.go](spot/market.go) — 再平衡期间的 WSS 部分深度缓存（20 档、100ms），供估值与滑点检查使用。

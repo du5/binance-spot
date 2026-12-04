@@ -68,19 +68,16 @@ func TestBuildPlansIncludesUSDT(t *testing.T) {
 	}
 }
 
-func TestSellableWithinSlippageCapsQuantity(t *testing.T) {
+func TestSellableAtPriceCapsQuantity(t *testing.T) {
 	bids := []binance.Bid{
 		{Price: "100", Quantity: "1"},
 		{Price: "99.9", Quantity: "1"},
-		{Price: "98.9", Quantity: "10"}, // 超出 1% 滑点
+		{Price: "98.9", Quantity: "10"}, // 低于限价
 	}
 
-	quantity, quote, best, err := sellableWithinSlippage(bids, 0.01, 5)
+	quantity, quote, err := sellableAtPrice(bids, 99, 5)
 	if err != nil {
-		t.Fatalf("sellableWithinSlippage: %v", err)
-	}
-	if best != 100 {
-		t.Errorf("best = %v, want 100", best)
+		t.Fatalf("sellableAtPrice: %v", err)
 	}
 	if math.Abs(quantity-2) > 1e-12 {
 		t.Errorf("quantity = %v, want 2", quantity)
@@ -90,19 +87,16 @@ func TestSellableWithinSlippageCapsQuantity(t *testing.T) {
 	}
 }
 
-func TestBuyableWithinSlippageCapsAmount(t *testing.T) {
+func TestBuyableAtPriceCapsAmount(t *testing.T) {
 	asks := []binance.Ask{
 		{Price: "100", Quantity: "1"},
 		{Price: "100.5", Quantity: "1"},
-		{Price: "102", Quantity: "10"}, // 超出 1% 滑点
+		{Price: "102", Quantity: "10"}, // 高于限价
 	}
 
-	quantity, quote, best, err := buyableWithinSlippage(asks, 0.01, 500)
+	quantity, quote, err := buyableAtPrice(asks, 101, 500)
 	if err != nil {
-		t.Fatalf("buyableWithinSlippage: %v", err)
-	}
-	if best != 100 {
-		t.Errorf("best = %v, want 100", best)
+		t.Fatalf("buyableAtPrice: %v", err)
 	}
 	if math.Abs(quantity-2) > 1e-12 {
 		t.Errorf("quantity = %v, want 2", quantity)
@@ -124,10 +118,10 @@ func TestRebalanceSellsBeforeBuying(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v3/exchangeInfo":
 			fmt.Fprint(w, `{"timezone":"UTC","serverTime":1,"symbols":[
-				{"symbol":"BNBUSDT","baseAsset":"BNB","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
-				{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
-				{"symbol":"ETHUSDT","baseAsset":"ETH","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
-				{"symbol":"SOLUSDT","baseAsset":"SOL","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]}
+				{"symbol":"BNBUSDT","baseAsset":"BNB","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.001"},{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
+				{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.001"},{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
+				{"symbol":"ETHUSDT","baseAsset":"ETH","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.001"},{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
+				{"symbol":"SOLUSDT","baseAsset":"SOL","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.001"},{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]}
 			]}`)
 		case "/api/v3/ticker/bookTicker":
 			fmt.Fprint(w, `[
@@ -160,14 +154,20 @@ func TestRebalanceSellsBeforeBuying(t *testing.T) {
 			}
 			side := r.Form.Get("side")
 			symbol := r.Form.Get("symbol")
+			if got := r.Form.Get("type"); got != string(binance.OrderTypeLimit) {
+				t.Errorf("order type = %q, want LIMIT", got)
+			}
+			if got := r.Form.Get("timeInForce"); got != string(binance.TimeInForceTypeIOC) {
+				t.Errorf("timeInForce = %q, want IOC", got)
+			}
+			if r.Form.Get("price") == "" {
+				t.Error("limit order is missing price")
+			}
 			executed := r.Form.Get("quantity")
-			quote := r.Form.Get("quoteOrderQty")
 			if executed == "" {
 				executed = "0"
 			}
-			if quote == "" {
-				quote = executed
-			}
+			quote := executed
 			mu.Lock()
 			orders = append(orders, side+" "+symbol)
 			if side == string(binance.SideTypeSell) {
@@ -259,7 +259,8 @@ func TestExecuteSellContinuesAfterTruncation(t *testing.T) {
 	position := &assetPosition{
 		asset: "BTC", symbol: "BTCUSDT",
 		free: 15, bid: 1, ask: 1,
-		stepSize: 0.001, minQty: 0.001, minNotional: 1, qtyPrecision: 3,
+		stepSize: 0.001, minQty: 0.001, minNotional: 0.5, qtyPrecision: 3,
+		tickSize: 0.001, pricePrecision: 3,
 	}
 	spotClient.executeSell(context.Background(), tradePlan{position: position, quoteAmount: 15}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil)
 
@@ -275,9 +276,9 @@ func TestExecuteSellContinuesAfterTruncation(t *testing.T) {
 
 func TestExecuteBuyContinuesAfterTruncation(t *testing.T) {
 	var (
-		mu           sync.Mutex
-		quoteAmounts []string
-		depthCalls   int
+		mu         sync.Mutex
+		quantities []string
+		depthCalls int
 	)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -299,11 +300,12 @@ func TestExecuteBuyContinuesAfterTruncation(t *testing.T) {
 				t.Errorf("parse order form: %v", err)
 				return
 			}
-			quoteAmount := r.Form.Get("quoteOrderQty")
+			quantity := r.Form.Get("quantity")
 			mu.Lock()
-			quoteAmounts = append(quoteAmounts, quoteAmount)
+			quantities = append(quantities, quantity)
 			mu.Unlock()
-			fmt.Fprintf(w, `{"symbol":"BTCUSDT","orderId":1,"status":"FILLED","executedQty":"1","cummulativeQuoteQty":%q}`, quoteAmount)
+			// 假设按最佳卖价 1 成交, 成交额等于数量
+			fmt.Fprintf(w, `{"symbol":"BTCUSDT","orderId":1,"status":"FILLED","executedQty":%q,"cummulativeQuoteQty":%q}`, quantity, quantity)
 		default:
 			http.Error(w, "unexpected endpoint", http.StatusNotFound)
 		}
@@ -318,25 +320,25 @@ func TestExecuteBuyContinuesAfterTruncation(t *testing.T) {
 	position := &assetPosition{
 		asset: "BTC", symbol: "BTCUSDT",
 		stepSize: 0.001, minQty: 0.001, minNotional: 1, qtyPrecision: 3,
-		quotePrecision: 8, quoteOrderQtyMarketAllowed: true,
+		tickSize: 0.001, pricePrecision: 3,
 	}
 	spotClient.executeBuy(context.Background(), position, 15, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil)
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(quoteAmounts) != 2 {
-		t.Fatalf("order quote amounts = %v, want two buy rounds", quoteAmounts)
+	if len(quantities) != 2 {
+		t.Fatalf("order quantities = %v, want two buy rounds", quantities)
 	}
-	if quoteAmounts[0] != "1.00000000" || quoteAmounts[1] != "14.00000000" {
-		t.Fatalf("order quote amounts = %v, want [1.00000000 14.00000000]", quoteAmounts)
+	if quantities[0] != "1.000" || quantities[1] != "13.861" {
+		t.Fatalf("order quantities = %v, want [1.000 13.861]", quantities)
 	}
 }
 
 func TestRebalanceSpendsExcessUSDT(t *testing.T) {
 	var (
-		mu            sync.Mutex
-		orders        []string
-		quoteOrderQty string
+		mu       sync.Mutex
+		orders   []string
+		quantity string
 	)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -344,7 +346,7 @@ func TestRebalanceSpendsExcessUSDT(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v3/exchangeInfo":
 			fmt.Fprint(w, `{"timezone":"UTC","serverTime":1,"symbols":[
-				{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]}
+				{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.001"},{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]}
 			]}`)
 		case "/api/v3/ticker/bookTicker":
 			fmt.Fprint(w, `[{"symbol":"BTCUSDT","bidPrice":"1","askPrice":"1"}]`)
@@ -362,9 +364,9 @@ func TestRebalanceSpendsExcessUSDT(t *testing.T) {
 			}
 			mu.Lock()
 			orders = append(orders, r.Form.Get("side")+" "+r.Form.Get("symbol"))
-			quoteOrderQty = r.Form.Get("quoteOrderQty")
+			quantity = r.Form.Get("quantity")
 			mu.Unlock()
-			fmt.Fprintf(w, `{"symbol":"%s","orderId":1,"status":"FILLED","executedQty":"10","cummulativeQuoteQty":"10"}`, r.Form.Get("symbol"))
+			fmt.Fprintf(w, `{"symbol":"%s","orderId":1,"status":"FILLED","executedQty":%q,"cummulativeQuoteQty":%q}`, r.Form.Get("symbol"), quantity, quantity)
 		default:
 			http.Error(w, "unexpected endpoint", http.StatusNotFound)
 		}
@@ -389,7 +391,7 @@ func TestRebalanceSpendsExcessUSDT(t *testing.T) {
 	if len(orders) != 1 || orders[0] != "BUY BTCUSDT" {
 		t.Fatalf("orders = %v, want only BUY BTCUSDT", orders)
 	}
-	if quoteOrderQty != "10.00000000" {
-		t.Fatalf("quoteOrderQty = %q, want 10.00000000", quoteOrderQty)
+	if quantity != "9.900" {
+		t.Fatalf("quantity = %q, want 9.900", quantity)
 	}
 }

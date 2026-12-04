@@ -14,6 +14,14 @@ func FloorToIncrement(value, increment float64) float64 {
 	return math.Floor((value+increment*1e-9)/increment) * increment
 }
 
+// CeilToIncrement 向上取整到交易所允许的价格步进。
+func CeilToIncrement(value, increment float64) float64 {
+	if increment <= 0 {
+		return 0
+	}
+	return math.Ceil((value-increment*1e-9)/increment) * increment
+}
+
 // FloorToPrecision 向下取整到指定小数精度。
 func FloorToPrecision(value float64, precision int) float64 {
 	if precision < 0 {

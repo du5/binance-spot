@@ -51,8 +51,8 @@ type assetPosition struct {
 	minNotional  float64
 	qtyPrecision int
 
-	quotePrecision             int
-	quoteOrderQtyMarketAllowed bool
+	tickSize       float64
+	pricePrecision int
 }
 
 func (p *assetPosition) midPrice() float64 {
@@ -242,15 +242,16 @@ func (s *Spot) loadPortfolio(ctx context.Context, ratios map[string]float64, mar
 		}
 
 		position := &assetPosition{
-			asset:                      asset,
-			symbol:                     symbol.Symbol,
-			ratio:                      cryptoRatios[asset],
-			quotePrecision:             symbol.QuoteAssetPrecision,
-			quoteOrderQtyMarketAllowed: symbol.QuoteOrderQtyMarketAllowed,
+			asset:  asset,
+			symbol: symbol.Symbol,
+			ratio:  cryptoRatios[asset],
 		}
 		applyFilters(position, symbol.Filters)
 		if position.stepSize <= 0 {
 			return nil, fmt.Errorf("%s 缺少可用的数量步进 stepSize", symbol.Symbol)
+		}
+		if position.tickSize <= 0 {
+			return nil, fmt.Errorf("%s 缺少可用的价格步进 tickSize", symbol.Symbol)
 		}
 		positions[asset] = position
 	}
@@ -328,33 +329,26 @@ func (s *Spot) loadTickers(ctx context.Context, symbols []string, positions map[
 	return nil
 }
 
-// applyFilters 从交易所过滤器中提取数量步进、最小下单量和最小名义价值。
+// applyFilters 从交易所过滤器中提取价格步进、数量步进、最小下单量和最小名义价值。
+// 统一使用限价单, 因此数量约束取 LOT_SIZE, 不使用 MARKET_LOT_SIZE。
 func applyFilters(position *assetPosition, filters []map[string]any) {
-	var marketStep, marketMinQty, marketMaxQty float64
 	for _, filter := range filters {
 		filterType, _ := filter["filterType"].(string)
 		switch filterType {
+		case string(binance.SymbolFilterTypePriceFilter):
+			position.tickSize = filterFloat(filter, "tickSize")
 		case string(binance.SymbolFilterTypeLotSize):
 			position.stepSize = filterFloat(filter, "stepSize")
 			position.minQty = filterFloat(filter, "minQty")
 			position.maxQty = filterFloat(filter, "maxQty")
-		case string(binance.SymbolFilterTypeMarketLotSize):
-			marketStep = filterFloat(filter, "stepSize")
-			marketMinQty = filterFloat(filter, "minQty")
-			marketMaxQty = filterFloat(filter, "maxQty")
 		case string(binance.SymbolFilterTypeNotional), string(binance.SymbolFilterTypeMinNotional):
 			if minNotional := filterFloat(filter, "minNotional"); minNotional > position.minNotional {
 				position.minNotional = minNotional
 			}
 		}
 	}
-	// 市价单优先使用 MARKET_LOT_SIZE 的约束。
-	if marketStep > 0 {
-		position.stepSize = marketStep
-		position.minQty = marketMinQty
-		position.maxQty = marketMaxQty
-	}
 	position.qtyPrecision = tools.IncrementPrecision(position.stepSize)
+	position.pricePrecision = tools.IncrementPrecision(position.tickSize)
 }
 
 func (s *Spot) getBalances(ctx context.Context) (map[string]binance.Balance, error) {
@@ -407,7 +401,7 @@ func buildPlans(snapshot *portfolioSnapshot) (sells, buys []tradePlan, totalValu
 	return sells, buys, totalValue, targetUsdtValue, weightTotal
 }
 
-// executeSell 在允许滑点内卖出计划数量; 被订单薄截断时等待后重新查询深度继续卖出剩余部分。
+// executeSell 以滑点边界为限价 (IOC) 卖出计划数量; 被截断或部分成交时等待后重新查询深度继续。
 func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOptions, market *marketStream) {
 	position := plan.position
 	remaining := plan.quoteAmount / position.bid
@@ -428,51 +422,66 @@ func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOp
 			log.Printf("跳过卖出 %s: %v", position.symbol, err)
 			return
 		}
-		depthQuantity, estimatedQuote, bestBid, err := sellableWithinSlippage(bids, opts.MaxSlippage, remaining)
+		bestBid, err := bestBidPrice(bids)
 		if err != nil {
 			log.Printf("跳过卖出 %s: %v", position.symbol, err)
 			return
 		}
-		avgPrice := estimatedQuote / depthQuantity
+		limitPrice := tools.CeilToIncrement(bestBid*(1-opts.MaxSlippage), position.tickSize)
+		if limitPrice <= 0 {
+			log.Printf("跳过卖出 %s: 计算出的限价无效", position.symbol)
+			return
+		}
+		depthQuantity, _, err := sellableAtPrice(bids, limitPrice, remaining)
+		if err != nil {
+			log.Printf("跳过卖出 %s: %v", position.symbol, err)
+			return
+		}
 		quantity := tools.FloorToIncrement(depthQuantity, position.stepSize)
 		if quantity > position.free {
 			quantity = tools.FloorToIncrement(position.free, position.stepSize)
 		}
-		notional := quantity * avgPrice
+		notional := quantity * limitPrice
 		if quantity <= 0 || quantity < position.minQty || notional < position.minNotional {
 			log.Printf("跳过卖出 %s: 数量 %.12f / 名义价值 %.8f %s 低于交易所最小值", position.symbol, quantity, notional, quoteAsset)
 			return
 		}
 		if quantity < remaining {
-			log.Printf("卖出 %s 受订单薄滑点限制: 期望 %.12f, 本轮可执行 %.12f, 最佳买价 %.8f, 预估均价 %.8f",
-				position.symbol, remaining, quantity, bestBid, avgPrice)
+			log.Printf("卖出 %s 受订单薄滑点限制: 期望 %.12f, 本轮可执行 %.12f, 限价 %.8f, 最佳买价 %.8f",
+				position.symbol, remaining, quantity, limitPrice, bestBid)
 		}
 
 		response, err := s.NewCreateOrderService().
 			Symbol(position.symbol).
 			Side(binance.SideTypeSell).
-			Type(binance.OrderTypeMarket).
+			Type(binance.OrderTypeLimit).
+			TimeInForce(binance.TimeInForceTypeIOC).
+			Price(tools.FormatFloat(limitPrice, position.pricePrecision)).
 			Quantity(tools.FormatFloat(quantity, position.qtyPrecision)).
 			NewOrderRespType(binance.NewOrderRespTypeFULL).
 			Do(ctx)
 		if err != nil {
-			log.Printf("卖出 %s 失败, 数量 %.12f: %v", position.symbol, quantity, err)
+			log.Printf("卖出 %s 失败, 数量 %.12f, 限价 %.8f: %v", position.symbol, quantity, limitPrice, err)
 			return
 		}
 
 		executed, err := parseNonNegativeFloat(response.ExecutedQuantity)
-		if err != nil || executed <= 0 {
+		if err != nil {
 			log.Printf("卖出 %s 返回异常成交数量 %q, 停止继续卖出", position.symbol, response.ExecutedQuantity)
 			return
 		}
 		remaining -= executed
-		log.Printf("卖出 %s 成功: 数量 %s, 获得 %s %s, 订单号 %d",
-			position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
+		if executed > 0 {
+			log.Printf("卖出 %s 成功: 数量 %s, 获得 %s %s, 订单号 %d",
+				position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
+		} else {
+			log.Printf("卖出 %s 本轮未成交, 限价 %.8f", position.symbol, limitPrice)
+		}
 
 		if remaining <= 0 {
 			break
 		}
-		if remaining < position.minQty || remaining*avgPrice < position.minNotional {
+		if remaining < position.minQty || remaining*limitPrice < position.minNotional {
 			log.Printf("卖出 %s 剩余 %.12f 低于交易所最小值, 结束本轮卖出", position.symbol, remaining)
 			break
 		}
@@ -484,7 +493,7 @@ func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOp
 	}
 }
 
-// executeBuy 在允许滑点内花掉分配到的预算; 被订单薄截断时等待后重新查询深度继续买入剩余部分。
+// executeBuy 以滑点边界为限价 (IOC) 买入; 被截断或部分成交时等待后重新查询深度继续。
 func (s *Spot) executeBuy(ctx context.Context, position *assetPosition, quoteAmount float64, opts RebalanceOptions, market *marketStream) {
 	remaining := quoteAmount
 	if remaining <= 0 {
@@ -497,55 +506,63 @@ func (s *Spot) executeBuy(ctx context.Context, position *assetPosition, quoteAmo
 			log.Printf("跳过买入 %s: %v", position.symbol, err)
 			return
 		}
-		quantity, estimatedQuote, bestAsk, err := buyableWithinSlippage(asks, opts.MaxSlippage, remaining)
+		bestAsk, err := bestAskPrice(asks)
 		if err != nil {
 			log.Printf("跳过买入 %s: %v", position.symbol, err)
 			return
 		}
-		spend := tools.FloorToPrecision(estimatedQuote, position.quotePrecision)
-		if spend < position.minNotional {
-			log.Printf("跳过买入 %s: 金额 %.8f %s 低于交易所最小值 %.8f", position.symbol, spend, quoteAsset, position.minNotional)
+		limitPrice := tools.FloorToIncrement(bestAsk*(1+opts.MaxSlippage), position.tickSize)
+		if limitPrice <= 0 {
+			log.Printf("跳过买入 %s: 计算出的限价无效", position.symbol)
 			return
 		}
-		if spend < remaining {
-			log.Printf("买入 %s 受订单薄滑点限制: 期望 %s %.8f, 本轮可执行 %.8f, 最佳卖价 %.8f, 预估均价 %.8f",
-				position.symbol, quoteAsset, remaining, spend, bestAsk, estimatedQuote/quantity)
+		depthQuantity, _, err := buyableAtPrice(asks, limitPrice, remaining)
+		if err != nil {
+			log.Printf("跳过买入 %s: %v", position.symbol, err)
+			return
+		}
+		// 限价单按数量下单: 数量同时受预算与限价内深度约束, 保证花费不超过预算。
+		quantity := math.Min(depthQuantity, remaining/limitPrice)
+		quantity = tools.FloorToIncrement(quantity, position.stepSize)
+		if position.maxQty > 0 && quantity > position.maxQty {
+			quantity = tools.FloorToIncrement(position.maxQty, position.stepSize)
+		}
+		notional := quantity * limitPrice
+		if quantity <= 0 || quantity < position.minQty || notional < position.minNotional {
+			log.Printf("跳过买入 %s: 数量 %.12f / 名义价值 %.8f %s 低于交易所最小值", position.symbol, quantity, notional, quoteAsset)
+			return
+		}
+		if notional < remaining {
+			log.Printf("买入 %s 受订单薄滑点/预算限制: 期望 %s %.8f, 本轮可执行 %.8f, 限价 %.8f, 最佳卖价 %.8f",
+				position.symbol, quoteAsset, remaining, notional, limitPrice, bestAsk)
 		}
 
-		service := s.NewCreateOrderService().
+		response, err := s.NewCreateOrderService().
 			Symbol(position.symbol).
 			Side(binance.SideTypeBuy).
-			Type(binance.OrderTypeMarket).
-			NewOrderRespType(binance.NewOrderRespTypeFULL)
-
-		if position.quoteOrderQtyMarketAllowed {
-			service = service.QuoteOrderQty(tools.FormatFloat(spend, position.quotePrecision))
-		} else {
-			qty := tools.FloorToIncrement(quantity, position.stepSize)
-			if position.maxQty > 0 && qty > position.maxQty {
-				qty = tools.FloorToIncrement(position.maxQty, position.stepSize)
-			}
-			if qty <= 0 || qty < position.minQty || qty*bestAsk < position.minNotional {
-				log.Printf("跳过买入 %s: 按数量下单的数量 %.12f 低于交易所最小值", position.symbol, qty)
-				return
-			}
-			service = service.Quantity(tools.FormatFloat(qty, position.qtyPrecision))
-		}
-
-		response, err := service.Do(ctx)
+			Type(binance.OrderTypeLimit).
+			TimeInForce(binance.TimeInForceTypeIOC).
+			Price(tools.FormatFloat(limitPrice, position.pricePrecision)).
+			Quantity(tools.FormatFloat(quantity, position.qtyPrecision)).
+			NewOrderRespType(binance.NewOrderRespTypeFULL).
+			Do(ctx)
 		if err != nil {
-			log.Printf("买入 %s 失败, 金额 %.8f %s: %v", position.symbol, spend, quoteAsset, err)
+			log.Printf("买入 %s 失败, 数量 %.12f, 限价 %.8f: %v", position.symbol, quantity, limitPrice, err)
 			return
 		}
 
 		spent, err := parseNonNegativeFloat(response.CummulativeQuoteQuantity)
-		if err != nil || spent <= 0 {
+		if err != nil {
 			log.Printf("买入 %s 返回异常成交金额 %q, 停止继续买入", position.symbol, response.CummulativeQuoteQuantity)
 			return
 		}
 		remaining -= spent
-		log.Printf("买入 %s 成功: 数量 %s, 花费 %s %s, 订单号 %d",
-			position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
+		if spent > 0 {
+			log.Printf("买入 %s 成功: 数量 %s, 花费 %s %s, 订单号 %d",
+				position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
+		} else {
+			log.Printf("买入 %s 本轮未成交, 限价 %.8f", position.symbol, limitPrice)
+		}
 
 		if remaining <= 0 {
 			break
@@ -589,23 +606,37 @@ func cryptoSymbols(ratios map[string]float64) []string {
 	return symbols
 }
 
-// sellableWithinSlippage 返回买盘在允许滑点内可承接的数量与预估成交额。
-func sellableWithinSlippage(bids []binance.Bid, maxSlippage, desiredQty float64) (quantity, quote, bestPrice float64, err error) {
+func bestBidPrice(bids []binance.Bid) (float64, error) {
 	if len(bids) == 0 {
-		return 0, 0, 0, fmt.Errorf("订单薄没有可用买盘")
+		return 0, fmt.Errorf("订单薄没有可用买盘")
 	}
-	bestPrice, _, err = parseLevel(bids[0])
+	price, _, err := parseLevel(bids[0])
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("订单薄没有可用买盘: %w", err)
+		return 0, fmt.Errorf("订单薄没有可用买盘: %w", err)
 	}
-	minPrice := bestPrice * (1 - maxSlippage)
+	return price, nil
+}
+
+func bestAskPrice(asks []binance.Ask) (float64, error) {
+	if len(asks) == 0 {
+		return 0, fmt.Errorf("订单薄没有可用卖盘")
+	}
+	price, _, err := parseLevel(asks[0])
+	if err != nil {
+		return 0, fmt.Errorf("订单薄没有可用卖盘: %w", err)
+	}
+	return price, nil
+}
+
+// sellableAtPrice 返回限价内买盘可承接的数量与预估成交额。
+func sellableAtPrice(bids []binance.Bid, limitPrice, desiredQty float64) (quantity, quote float64, err error) {
 	remaining := desiredQty
 	for _, level := range bids {
 		price, amount, levelErr := parseLevel(level)
 		if levelErr != nil {
-			return 0, 0, bestPrice, fmt.Errorf("解析买盘档位失败: %w", levelErr)
+			return 0, 0, fmt.Errorf("解析买盘档位失败: %w", levelErr)
 		}
-		if price < minPrice {
+		if price < limitPrice {
 			break
 		}
 		take := math.Min(amount, remaining)
@@ -617,28 +648,20 @@ func sellableWithinSlippage(bids []binance.Bid, maxSlippage, desiredQty float64)
 		}
 	}
 	if quantity <= 0 {
-		return 0, 0, bestPrice, fmt.Errorf("买盘在 %.4f%% 滑点内没有可成交深度", maxSlippage*100)
+		return 0, 0, fmt.Errorf("买盘在限价 %.8f 内没有可成交深度", limitPrice)
 	}
-	return quantity, quote, bestPrice, nil
+	return quantity, quote, nil
 }
 
-// buyableWithinSlippage 返回卖盘在允许滑点内可承接的金额与预估数量。
-func buyableWithinSlippage(asks []binance.Ask, maxSlippage, desiredQuote float64) (quantity, quote, bestPrice float64, err error) {
-	if len(asks) == 0 {
-		return 0, 0, 0, fmt.Errorf("订单薄没有可用卖盘")
-	}
-	bestPrice, _, err = parseLevel(asks[0])
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("订单薄没有可用卖盘: %w", err)
-	}
-	maxPrice := bestPrice * (1 + maxSlippage)
+// buyableAtPrice 返回限价内卖盘可承接的数量与预估成交额。
+func buyableAtPrice(asks []binance.Ask, limitPrice, desiredQuote float64) (quantity, quote float64, err error) {
 	remaining := desiredQuote
 	for _, level := range asks {
 		price, amount, levelErr := parseLevel(level)
 		if levelErr != nil {
-			return 0, 0, bestPrice, fmt.Errorf("解析卖盘档位失败: %w", levelErr)
+			return 0, 0, fmt.Errorf("解析卖盘档位失败: %w", levelErr)
 		}
-		if price > maxPrice {
+		if price > limitPrice {
 			break
 		}
 		levelQuote := price * amount
@@ -651,9 +674,9 @@ func buyableWithinSlippage(asks []binance.Ask, maxSlippage, desiredQuote float64
 		}
 	}
 	if quote <= 0 {
-		return 0, 0, bestPrice, fmt.Errorf("卖盘在 %.4f%% 滑点内没有可成交深度", maxSlippage*100)
+		return 0, 0, fmt.Errorf("卖盘在限价 %.8f 内没有可成交深度", limitPrice)
 	}
-	return quantity, quote, bestPrice, nil
+	return quantity, quote, nil
 }
 
 func parseLevel(level binance.Bid) (price, quantity float64, err error) {

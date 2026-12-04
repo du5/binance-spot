@@ -12,6 +12,13 @@ func TestFloorToIncrement(t *testing.T) {
 	}
 }
 
+func TestCeilToIncrement(t *testing.T) {
+	got := CeilToIncrement(98.999999999, 0.01)
+	if math.Abs(got-99) > 1e-12 {
+		t.Fatalf("CeilToIncrement = %.12f, want 99", got)
+	}
+}
+
 func TestFloorToPrecision(t *testing.T) {
 	got := FloorToPrecision(12.345678, 2)
 	if math.Abs(got-12.34) > 1e-12 {
