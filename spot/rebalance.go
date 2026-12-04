@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"binance-spot/tools"
 
@@ -16,12 +17,22 @@ import (
 
 const quoteAsset = "USDT"
 
+const (
+	// truncationRetryInterval 是受滑点截断后继续吃深度的等待时间。
+	truncationRetryInterval = time.Second
+	// maxTruncationRounds 限制单个计划的追加轮数, 防止订单薄长期无法承接时无限循环。
+	maxTruncationRounds = 60
+)
+
 // RebalanceOptions 控制下单前的风控参数。
 type RebalanceOptions struct {
 	// MaxSlippage 是允许的最大滑点比例, 0.005 表示 0.5%。
 	MaxSlippage float64
-	// DepthLimit 是下单前查询订单薄的档位数量。
+	// DepthLimit 是 REST 回退时查询订单薄的档位数量。
 	DepthLimit int
+
+	// disableMarketStream 仅供测试使用, 禁止连接真实 WebSocket 行情。
+	disableMarketStream bool
 }
 
 type assetPosition struct {
@@ -73,7 +84,25 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 		opts.DepthLimit = 500
 	}
 
-	snapshot, err := s.loadPortfolio(ctx, ratios)
+	// 再平衡期间订阅订单薄, 用 WSS 行情替代 bookTicker / depth 的 REST 轮询;
+	// 订阅失败或超时则回退 REST, 不影响交易流程。
+	symbols := cryptoSymbols(ratios)
+	var market *marketStream
+	if len(symbols) > 0 && !opts.disableMarketStream {
+		stream, err := startMarketStream(symbols)
+		if err != nil {
+			log.Printf("行情 WebSocket 启动失败, 回退 REST: %v", err)
+		} else if err := stream.waitReady(symbols, marketStreamReadyTimeout); err != nil {
+			log.Printf("行情 WebSocket 就绪失败, 回退 REST: %v", err)
+			stream.close()
+		} else {
+			market = stream
+			defer stream.close()
+			log.Printf("行情 WebSocket 已就绪: %d 个交易对, %s 档深度", len(symbols), marketStreamLevels)
+		}
+	}
+
+	snapshot, err := s.loadPortfolio(ctx, ratios, market)
 	if err != nil {
 		return err
 	}
@@ -104,7 +133,7 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 
 	// 必须先完成全部卖出, 用卖出所得补足低配资产和 USDT 目标。
 	for _, plan := range sells {
-		s.executeSell(ctx, plan, opts)
+		s.executeSell(ctx, plan, opts, market)
 	}
 
 	usdtFreeAfter, err := s.getFreeBalance(ctx, quoteAsset)
@@ -136,14 +165,15 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 	log.Printf("卖出阶段结束: 可用于买入的 %s 预算 %.2f", quoteAsset, buyBudget)
 	for _, plan := range buys {
 		allocated := buyBudget * plan.quoteAmount / totalBuyNeed
-		s.executeBuy(ctx, plan.position, allocated, opts)
+		s.executeBuy(ctx, plan.position, allocated, opts, market)
 	}
 	log.Printf("再平衡完成: 买入预算 %.2f %s", buyBudget, quoteAsset)
 	return nil
 }
 
 // loadPortfolio 拉取交易规则、行情与余额。USDT 作为现金资产单独处理, 不计入 positions。
-func (s *Spot) loadPortfolio(ctx context.Context, ratios map[string]float64) (*portfolioSnapshot, error) {
+// market 非空时买一/卖一价优先取自 WebSocket 快照。
+func (s *Spot) loadPortfolio(ctx context.Context, ratios map[string]float64, market *marketStream) (*portfolioSnapshot, error) {
 	if len(ratios) == 0 {
 		return nil, fmt.Errorf("没有配置任何资产比例")
 	}
@@ -242,22 +272,28 @@ func (s *Spot) loadPortfolio(ctx context.Context, ratios map[string]float64) (*p
 		}
 	}
 
-	tickers, err := s.NewListBookTickersService().Symbols(symbols...).Do(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("获取买一卖一价失败: %w", err)
+	if market != nil {
+		missing := make([]string, 0)
+		for _, position := range positions {
+			bid, ask, ok := market.bestBidAsk(position.symbol)
+			if !ok {
+				missing = append(missing, position.symbol)
+				continue
+			}
+			position.bid, position.ask = bid, ask
+		}
+		if len(missing) > 0 {
+			if err := s.loadTickers(ctx, missing, positions, symbolToAsset); err != nil {
+				return nil, err
+			}
+		}
+	} else if err := s.loadTickers(ctx, symbols, positions, symbolToAsset); err != nil {
+		return nil, err
 	}
-	for _, ticker := range tickers {
-		position, ok := positions[symbolToAsset[ticker.Symbol]]
-		if !ok {
-			continue
-		}
-		position.bid, err = parsePositiveFloat(ticker.BidPrice)
-		if err != nil {
-			return nil, fmt.Errorf("解析 %s 买一价失败: %w", ticker.Symbol, err)
-		}
-		position.ask, err = parsePositiveFloat(ticker.AskPrice)
-		if err != nil {
-			return nil, fmt.Errorf("解析 %s 卖一价失败: %w", ticker.Symbol, err)
+
+	for _, position := range positions {
+		if position.bid <= 0 || position.ask <= 0 {
+			return nil, fmt.Errorf("%s 没有可用的买一/卖一价", position.symbol)
 		}
 	}
 
@@ -267,6 +303,29 @@ func (s *Spot) loadPortfolio(ctx context.Context, ratios map[string]float64) (*p
 	}
 	snapshot.positions = ordered
 	return snapshot, nil
+}
+
+// loadTickers 通过 REST 补全买一/卖一价, 用于 WebSocket 未覆盖或数据过期的交易对。
+func (s *Spot) loadTickers(ctx context.Context, symbols []string, positions map[string]*assetPosition, symbolToAsset map[string]string) error {
+	tickers, err := s.NewListBookTickersService().Symbols(symbols...).Do(ctx)
+	if err != nil {
+		return fmt.Errorf("获取买一卖一价失败: %w", err)
+	}
+	for _, ticker := range tickers {
+		position, ok := positions[symbolToAsset[ticker.Symbol]]
+		if !ok {
+			continue
+		}
+		position.bid, err = parsePositiveFloat(ticker.BidPrice)
+		if err != nil {
+			return fmt.Errorf("解析 %s 买一价失败: %w", ticker.Symbol, err)
+		}
+		position.ask, err = parsePositiveFloat(ticker.AskPrice)
+		if err != nil {
+			return fmt.Errorf("解析 %s 卖一价失败: %w", ticker.Symbol, err)
+		}
+	}
+	return nil
 }
 
 // applyFilters 从交易所过滤器中提取数量步进、最小下单量和最小名义价值。
@@ -348,114 +407,186 @@ func buildPlans(snapshot *portfolioSnapshot) (sells, buys []tradePlan, totalValu
 	return sells, buys, totalValue, targetUsdtValue, weightTotal
 }
 
-// executeSell 在允许滑点内尽量卖出计划金额对应的数量。
-func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOptions) {
+// executeSell 在允许滑点内卖出计划数量; 被订单薄截断时等待后重新查询深度继续卖出剩余部分。
+func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOptions, market *marketStream) {
 	position := plan.position
-	desiredQty := plan.quoteAmount / position.bid
-	if desiredQty > position.free {
-		desiredQty = position.free // 冻结中的资产无法卖出
+	remaining := plan.quoteAmount / position.bid
+	if remaining > position.free {
+		remaining = position.free // 冻结中的资产无法卖出
 	}
-	if position.maxQty > 0 && desiredQty > position.maxQty {
-		desiredQty = position.maxQty
+	if position.maxQty > 0 && remaining > position.maxQty {
+		remaining = position.maxQty
 	}
-	if desiredQty <= 0 {
+	if remaining <= 0 {
 		log.Printf("跳过卖出 %s: 可用余额不足", position.symbol)
 		return
 	}
 
-	depth, err := s.NewDepthService().Symbol(position.symbol).Limit(opts.DepthLimit).Do(ctx)
-	if err != nil {
-		log.Printf("跳过卖出 %s: 获取订单薄失败: %v", position.symbol, err)
-		return
-	}
-	depthQuantity, estimatedQuote, bestBid, err := sellableWithinSlippage(depth.Bids, opts.MaxSlippage, desiredQty)
-	if err != nil {
-		log.Printf("跳过卖出 %s: %v", position.symbol, err)
-		return
-	}
-	avgPrice := estimatedQuote / depthQuantity
-	quantity := tools.FloorToIncrement(depthQuantity, position.stepSize)
-	if quantity > position.free {
-		quantity = tools.FloorToIncrement(position.free, position.stepSize)
-	}
-	notional := quantity * avgPrice
-	if quantity <= 0 || quantity < position.minQty || notional < position.minNotional {
-		log.Printf("跳过卖出 %s: 数量 %.12f / 名义价值 %.8f %s 低于交易所最小值", position.symbol, quantity, notional, quoteAsset)
-		return
-	}
-	if quantity < desiredQty {
-		log.Printf("卖出 %s 受订单薄滑点限制: 期望 %.12f, 可执行 %.12f, 最佳买价 %.8f, 预估均价 %.8f",
-			position.symbol, desiredQty, quantity, bestBid, avgPrice)
-	}
-
-	response, err := s.NewCreateOrderService().
-		Symbol(position.symbol).
-		Side(binance.SideTypeSell).
-		Type(binance.OrderTypeMarket).
-		Quantity(tools.FormatFloat(quantity, position.qtyPrecision)).
-		NewOrderRespType(binance.NewOrderRespTypeFULL).
-		Do(ctx)
-	if err != nil {
-		log.Printf("卖出 %s 失败, 数量 %.12f: %v", position.symbol, quantity, err)
-		return
-	}
-	log.Printf("卖出 %s 成功: 数量 %s, 获得 %s %s, 订单号 %d",
-		position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
-}
-
-// executeBuy 在允许滑点内尽量花掉分配到的预算。
-func (s *Spot) executeBuy(ctx context.Context, position *assetPosition, quoteAmount float64, opts RebalanceOptions) {
-	if quoteAmount <= 0 {
-		return
-	}
-
-	depth, err := s.NewDepthService().Symbol(position.symbol).Limit(opts.DepthLimit).Do(ctx)
-	if err != nil {
-		log.Printf("跳过买入 %s: 获取订单薄失败: %v", position.symbol, err)
-		return
-	}
-	quantity, estimatedQuote, bestAsk, err := buyableWithinSlippage(depth.Asks, opts.MaxSlippage, quoteAmount)
-	if err != nil {
-		log.Printf("跳过买入 %s: %v", position.symbol, err)
-		return
-	}
-	spend := tools.FloorToPrecision(estimatedQuote, position.quotePrecision)
-	if spend < position.minNotional {
-		log.Printf("跳过买入 %s: 金额 %.8f %s 低于交易所最小值 %.8f", position.symbol, spend, quoteAsset, position.minNotional)
-		return
-	}
-	if spend < quoteAmount {
-		log.Printf("买入 %s 受订单薄滑点限制: 期望 %s %.8f, 可执行 %.8f, 最佳卖价 %.8f, 预估均价 %.8f",
-			position.symbol, quoteAsset, quoteAmount, spend, bestAsk, estimatedQuote/quantity)
-	}
-
-	service := s.NewCreateOrderService().
-		Symbol(position.symbol).
-		Side(binance.SideTypeBuy).
-		Type(binance.OrderTypeMarket).
-		NewOrderRespType(binance.NewOrderRespTypeFULL)
-
-	if position.quoteOrderQtyMarketAllowed {
-		service = service.QuoteOrderQty(tools.FormatFloat(spend, position.quotePrecision))
-	} else {
-		qty := tools.FloorToIncrement(quantity, position.stepSize)
-		if position.maxQty > 0 && qty > position.maxQty {
-			qty = tools.FloorToIncrement(position.maxQty, position.stepSize)
-		}
-		if qty <= 0 || qty < position.minQty || qty*bestAsk < position.minNotional {
-			log.Printf("跳过买入 %s: 按数量下单的数量 %.12f 低于交易所最小值", position.symbol, qty)
+	for round := 1; remaining > 0 && round <= maxTruncationRounds; round++ {
+		bids, _, err := s.orderBook(ctx, position.symbol, opts, market)
+		if err != nil {
+			log.Printf("跳过卖出 %s: %v", position.symbol, err)
 			return
 		}
-		service = service.Quantity(tools.FormatFloat(qty, position.qtyPrecision))
-	}
+		depthQuantity, estimatedQuote, bestBid, err := sellableWithinSlippage(bids, opts.MaxSlippage, remaining)
+		if err != nil {
+			log.Printf("跳过卖出 %s: %v", position.symbol, err)
+			return
+		}
+		avgPrice := estimatedQuote / depthQuantity
+		quantity := tools.FloorToIncrement(depthQuantity, position.stepSize)
+		if quantity > position.free {
+			quantity = tools.FloorToIncrement(position.free, position.stepSize)
+		}
+		notional := quantity * avgPrice
+		if quantity <= 0 || quantity < position.minQty || notional < position.minNotional {
+			log.Printf("跳过卖出 %s: 数量 %.12f / 名义价值 %.8f %s 低于交易所最小值", position.symbol, quantity, notional, quoteAsset)
+			return
+		}
+		if quantity < remaining {
+			log.Printf("卖出 %s 受订单薄滑点限制: 期望 %.12f, 本轮可执行 %.12f, 最佳买价 %.8f, 预估均价 %.8f",
+				position.symbol, remaining, quantity, bestBid, avgPrice)
+		}
 
-	response, err := service.Do(ctx)
-	if err != nil {
-		log.Printf("买入 %s 失败, 金额 %.8f %s: %v", position.symbol, spend, quoteAsset, err)
+		response, err := s.NewCreateOrderService().
+			Symbol(position.symbol).
+			Side(binance.SideTypeSell).
+			Type(binance.OrderTypeMarket).
+			Quantity(tools.FormatFloat(quantity, position.qtyPrecision)).
+			NewOrderRespType(binance.NewOrderRespTypeFULL).
+			Do(ctx)
+		if err != nil {
+			log.Printf("卖出 %s 失败, 数量 %.12f: %v", position.symbol, quantity, err)
+			return
+		}
+
+		executed, err := parseNonNegativeFloat(response.ExecutedQuantity)
+		if err != nil || executed <= 0 {
+			log.Printf("卖出 %s 返回异常成交数量 %q, 停止继续卖出", position.symbol, response.ExecutedQuantity)
+			return
+		}
+		remaining -= executed
+		log.Printf("卖出 %s 成功: 数量 %s, 获得 %s %s, 订单号 %d",
+			position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
+
+		if remaining <= 0 {
+			break
+		}
+		if remaining < position.minQty || remaining*avgPrice < position.minNotional {
+			log.Printf("卖出 %s 剩余 %.12f 低于交易所最小值, 结束本轮卖出", position.symbol, remaining)
+			break
+		}
+		log.Printf("卖出 %s 等待 %s 后继续卖出剩余 %.12f", position.symbol, truncationRetryInterval, remaining)
+		time.Sleep(truncationRetryInterval)
+	}
+	if remaining > 0 {
+		log.Printf("卖出 %s 仍有 %.12f 未成交, 留待下次再平衡", position.symbol, remaining)
+	}
+}
+
+// executeBuy 在允许滑点内花掉分配到的预算; 被订单薄截断时等待后重新查询深度继续买入剩余部分。
+func (s *Spot) executeBuy(ctx context.Context, position *assetPosition, quoteAmount float64, opts RebalanceOptions, market *marketStream) {
+	remaining := quoteAmount
+	if remaining <= 0 {
 		return
 	}
-	log.Printf("买入 %s 成功: 数量 %s, 花费 %s %s, 订单号 %d",
-		position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
+
+	for round := 1; remaining > 0 && round <= maxTruncationRounds; round++ {
+		_, asks, err := s.orderBook(ctx, position.symbol, opts, market)
+		if err != nil {
+			log.Printf("跳过买入 %s: %v", position.symbol, err)
+			return
+		}
+		quantity, estimatedQuote, bestAsk, err := buyableWithinSlippage(asks, opts.MaxSlippage, remaining)
+		if err != nil {
+			log.Printf("跳过买入 %s: %v", position.symbol, err)
+			return
+		}
+		spend := tools.FloorToPrecision(estimatedQuote, position.quotePrecision)
+		if spend < position.minNotional {
+			log.Printf("跳过买入 %s: 金额 %.8f %s 低于交易所最小值 %.8f", position.symbol, spend, quoteAsset, position.minNotional)
+			return
+		}
+		if spend < remaining {
+			log.Printf("买入 %s 受订单薄滑点限制: 期望 %s %.8f, 本轮可执行 %.8f, 最佳卖价 %.8f, 预估均价 %.8f",
+				position.symbol, quoteAsset, remaining, spend, bestAsk, estimatedQuote/quantity)
+		}
+
+		service := s.NewCreateOrderService().
+			Symbol(position.symbol).
+			Side(binance.SideTypeBuy).
+			Type(binance.OrderTypeMarket).
+			NewOrderRespType(binance.NewOrderRespTypeFULL)
+
+		if position.quoteOrderQtyMarketAllowed {
+			service = service.QuoteOrderQty(tools.FormatFloat(spend, position.quotePrecision))
+		} else {
+			qty := tools.FloorToIncrement(quantity, position.stepSize)
+			if position.maxQty > 0 && qty > position.maxQty {
+				qty = tools.FloorToIncrement(position.maxQty, position.stepSize)
+			}
+			if qty <= 0 || qty < position.minQty || qty*bestAsk < position.minNotional {
+				log.Printf("跳过买入 %s: 按数量下单的数量 %.12f 低于交易所最小值", position.symbol, qty)
+				return
+			}
+			service = service.Quantity(tools.FormatFloat(qty, position.qtyPrecision))
+		}
+
+		response, err := service.Do(ctx)
+		if err != nil {
+			log.Printf("买入 %s 失败, 金额 %.8f %s: %v", position.symbol, spend, quoteAsset, err)
+			return
+		}
+
+		spent, err := parseNonNegativeFloat(response.CummulativeQuoteQuantity)
+		if err != nil || spent <= 0 {
+			log.Printf("买入 %s 返回异常成交金额 %q, 停止继续买入", position.symbol, response.CummulativeQuoteQuantity)
+			return
+		}
+		remaining -= spent
+		log.Printf("买入 %s 成功: 数量 %s, 花费 %s %s, 订单号 %d",
+			position.symbol, response.ExecutedQuantity, response.CummulativeQuoteQuantity, quoteAsset, response.OrderID)
+
+		if remaining <= 0 {
+			break
+		}
+		if remaining < position.minNotional {
+			log.Printf("买入 %s 剩余 %.8f %s 低于交易所最小值, 结束本轮买入", position.symbol, remaining, quoteAsset)
+			break
+		}
+		log.Printf("买入 %s 等待 %s 后继续买入剩余 %.8f %s", position.symbol, truncationRetryInterval, remaining, quoteAsset)
+		time.Sleep(truncationRetryInterval)
+	}
+	if remaining > 0 {
+		log.Printf("买入 %s 仍有 %.8f %s 未成交, 留待下次再平衡", position.symbol, remaining, quoteAsset)
+	}
+}
+
+// orderBook 返回最新订单薄: 优先使用 WebSocket 快照, 数据缺失或过期时回退 REST。
+func (s *Spot) orderBook(ctx context.Context, symbol string, opts RebalanceOptions, market *marketStream) ([]binance.Bid, []binance.Ask, error) {
+	if market != nil {
+		if bids, asks, ok := market.snapshot(symbol, marketDataMaxAge); ok {
+			return bids, asks, nil
+		}
+	}
+	depth, err := s.NewDepthService().Symbol(symbol).Limit(opts.DepthLimit).Do(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("获取订单薄失败: %w", err)
+	}
+	return depth.Bids, depth.Asks, nil
+}
+
+// cryptoSymbols 返回配置中除 USDT 外的交易对列表。
+func cryptoSymbols(ratios map[string]float64) []string {
+	symbols := make([]string, 0, len(ratios))
+	for asset := range ratios {
+		if strings.EqualFold(asset, quoteAsset) {
+			continue
+		}
+		symbols = append(symbols, strings.ToUpper(asset)+quoteAsset)
+	}
+	sort.Strings(symbols)
+	return symbols
 }
 
 // sellableWithinSlippage 返回买盘在允许滑点内可承接的数量与预估成交额。

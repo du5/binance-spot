@@ -160,13 +160,21 @@ func TestRebalanceSellsBeforeBuying(t *testing.T) {
 			}
 			side := r.Form.Get("side")
 			symbol := r.Form.Get("symbol")
+			executed := r.Form.Get("quantity")
+			quote := r.Form.Get("quoteOrderQty")
+			if executed == "" {
+				executed = "0"
+			}
+			if quote == "" {
+				quote = executed
+			}
 			mu.Lock()
 			orders = append(orders, side+" "+symbol)
 			if side == string(binance.SideTypeSell) {
 				sold = true
 			}
 			mu.Unlock()
-			fmt.Fprintf(w, `{"symbol":"%s","orderId":1,"status":"FILLED","executedQty":"1","cummulativeQuoteQty":"5"}`, symbol)
+			fmt.Fprintf(w, `{"symbol":"%s","orderId":1,"status":"FILLED","executedQty":%q,"cummulativeQuoteQty":%q}`, symbol, executed, quote)
 		default:
 			http.Error(w, "unexpected endpoint", http.StatusNotFound)
 		}
@@ -183,7 +191,7 @@ func TestRebalanceSellsBeforeBuying(t *testing.T) {
 		"SOL": 15,
 		"BTC": 35,
 		"ETH": 25,
-	}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100})
+	}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100, disableMarketStream: true})
 	if err != nil {
 		t.Fatalf("Rebalance: %v", err)
 	}
@@ -203,6 +211,124 @@ func TestRebalanceSellsBeforeBuying(t *testing.T) {
 		if strings.Contains(order, "DOGE") {
 			t.Fatalf("orders = %v, unconfigured DOGE should be ignored", orders)
 		}
+	}
+}
+
+func TestExecuteSellContinuesAfterTruncation(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		quantities []string
+		depthCalls int
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/depth":
+			mu.Lock()
+			depthCalls++
+			call := depthCalls
+			mu.Unlock()
+			if call == 1 {
+				// 1% 滑点范围内只有 1 个币, 0.98 超出范围
+				fmt.Fprint(w, `{"lastUpdateId":1,"bids":[["1","1"],["0.98","100"]],"asks":[["1","1000000"]]}`)
+				return
+			}
+			fmt.Fprint(w, `{"lastUpdateId":1,"bids":[["1","1000000"]],"asks":[["1","1000000"]]}`)
+		case "/api/v3/order":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse order form: %v", err)
+				return
+			}
+			quantity := r.Form.Get("quantity")
+			mu.Lock()
+			quantities = append(quantities, quantity)
+			mu.Unlock()
+			fmt.Fprintf(w, `{"symbol":"BTCUSDT","orderId":1,"status":"FILLED","executedQty":%q,"cummulativeQuoteQty":"1"}`, quantity)
+		default:
+			http.Error(w, "unexpected endpoint", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := binance.NewClient("test", "test")
+	client.BaseURL = server.URL
+	client.HTTPClient = server.Client()
+	spotClient := &Spot{Client: client}
+
+	position := &assetPosition{
+		asset: "BTC", symbol: "BTCUSDT",
+		free: 15, bid: 1, ask: 1,
+		stepSize: 0.001, minQty: 0.001, minNotional: 1, qtyPrecision: 3,
+	}
+	spotClient.executeSell(context.Background(), tradePlan{position: position, quoteAmount: 15}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(quantities) != 2 {
+		t.Fatalf("order quantities = %v, want two sell rounds", quantities)
+	}
+	if quantities[0] != "1.000" || quantities[1] != "14.000" {
+		t.Fatalf("order quantities = %v, want [1.000 14.000]", quantities)
+	}
+}
+
+func TestExecuteBuyContinuesAfterTruncation(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		quoteAmounts []string
+		depthCalls   int
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/depth":
+			mu.Lock()
+			depthCalls++
+			call := depthCalls
+			mu.Unlock()
+			if call == 1 {
+				// 1% 滑点范围内只有 1 USDT 的卖盘, 1.02 超出范围
+				fmt.Fprint(w, `{"lastUpdateId":1,"bids":[["1","1000000"]],"asks":[["1","1"],["1.02","100"]]}`)
+				return
+			}
+			fmt.Fprint(w, `{"lastUpdateId":1,"bids":[["1","1000000"]],"asks":[["1","1000000"]]}`)
+		case "/api/v3/order":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse order form: %v", err)
+				return
+			}
+			quoteAmount := r.Form.Get("quoteOrderQty")
+			mu.Lock()
+			quoteAmounts = append(quoteAmounts, quoteAmount)
+			mu.Unlock()
+			fmt.Fprintf(w, `{"symbol":"BTCUSDT","orderId":1,"status":"FILLED","executedQty":"1","cummulativeQuoteQty":%q}`, quoteAmount)
+		default:
+			http.Error(w, "unexpected endpoint", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := binance.NewClient("test", "test")
+	client.BaseURL = server.URL
+	client.HTTPClient = server.Client()
+	spotClient := &Spot{Client: client}
+
+	position := &assetPosition{
+		asset: "BTC", symbol: "BTCUSDT",
+		stepSize: 0.001, minQty: 0.001, minNotional: 1, qtyPrecision: 3,
+		quotePrecision: 8, quoteOrderQtyMarketAllowed: true,
+	}
+	spotClient.executeBuy(context.Background(), position, 15, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(quoteAmounts) != 2 {
+		t.Fatalf("order quote amounts = %v, want two buy rounds", quoteAmounts)
+	}
+	if quoteAmounts[0] != "1.00000000" || quoteAmounts[1] != "14.00000000" {
+		t.Fatalf("order quote amounts = %v, want [1.00000000 14.00000000]", quoteAmounts)
 	}
 }
 
@@ -253,7 +379,7 @@ func TestRebalanceSpendsExcessUSDT(t *testing.T) {
 	err := spotClient.Rebalance(context.Background(), map[string]float64{
 		"BTC":  40,
 		"USDT": 60,
-	}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100})
+	}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100, disableMarketStream: true})
 	if err != nil {
 		t.Fatalf("Rebalance: %v", err)
 	}

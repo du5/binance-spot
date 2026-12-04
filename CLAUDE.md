@@ -32,9 +32,11 @@ go vet ./...
   4. **先顺序执行全部卖出**；
   5. 重新查询 USDT 余额计算买入预算：配置了 USDT 时，预算 = max(0, 卖出后 USDT 总额 − USDT 目标价值)，且不超过可用 USDT 与买入总缺口；未配置 USDT 时只花本轮卖出新增的 USDT；
   6. 按各资产缺口比例分配预算并买入。
-- 滑点保护：每笔下单前调用 `/api/v3/depth`（`limit=depth_limit`）。卖单只累计价格 ≥ 最佳买价 × (1−`max_slippage`) 的买盘深度；买单只累计价格 ≤ 最佳卖价 × (1+`max_slippage`) 的卖盘深度。超出可成交深度部分自动截断；截断后低于 `minQty` / `minNotional` 则跳过该笔。
+- 滑点保护：每笔下单前获取最新订单薄（优先 WSS 20 档缓存，过期或失败回退 REST `/api/v3/depth`，`limit=depth_limit`）。卖单只累计价格 ≥ 最佳买价 × (1−`max_slippage`) 的买盘深度；买单只累计价格 ≤ 最佳卖价 × (1+`max_slippage`) 的卖盘深度。超出可成交深度部分自动截断；截断后等待 1 秒重新查询最新深度，继续执行剩余部分（买卖相同，单计划最多 60 轮）。剩余低于 `minQty` / `minNotional` 或达到轮数上限时结束，留待下次再平衡。
 - 交易所规则：数量约束优先取 `MARKET_LOT_SIZE`（缺失时用 `LOT_SIZE`）的 `stepSize`/`minQty`/`maxQty`；`minNotional` 取 `NOTIONAL`/`MIN_NOTIONAL` 中较大值；冻结余额计入估值但不能卖出；买入在 `quoteOrderQtyMarketAllowed` 为 true 时用 `quoteOrderQty`，否则按数量下单。
+- 行情来源：再平衡开始时按交易对订阅 `<symbol>@depth20@100ms` WSS 部分深度，本地缓存最新盘口；买一/卖一与下单前深度优先用缓存，快照超过 3 秒未更新或订阅失败/超时（5 秒）则回退 REST（`depth_limit` 仅作用于回退）。`exchangeInfo`、账户余额、下单仍走 REST（无 WS 等价接口或收益不足）。订阅在本次再平衡结束后关闭，不会常驻。
 - [spot/client.go](spot/client.go) — 密钥读取、连通性校验、服务器时间同步；`tradeMu` 保证交易串行。
+- [spot/market.go](spot/market.go) — 再平衡期间的 WSS 部分深度缓存（20 档、100ms），供估值与滑点检查使用。
 - [tools/](tools/) — 按步进/精度向下取整与安全格式化下单参数。
 
 ## 测试模式
