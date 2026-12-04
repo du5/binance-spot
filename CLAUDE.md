@@ -1,0 +1,46 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 项目说明
+
+币安现货组合再平衡机器人。按配置文件中的目标权重，默认在每月 2 号 00:00 UTC 执行一次再平衡：先卖出超配资产，再用卖出所得买入低配资产。所有交易走 `<基础资产>USDT` 交易对、市价单，下单前查询订单薄深度限制滑点。使用真实资金，没有 dry-run。
+
+## 常用命令
+
+```bash
+cp config/config.json.example config/config.json   # 首次运行; config.json 已被 gitignore
+go build ./...
+go run . --config config.json         # 常驻, 按 cron 调度
+go run . --config config.json -once   # 立即执行一次后退出, 用于手动验证
+go test ./...
+go test ./spot -run TestRebalanceSellsBeforeBuying -v   # 运行单个测试
+go vet ./...
+```
+
+- `API_KEY` / `SECRET_KEY` 环境变量必填，`.env` 通过 `godotenv/autoload` 自动加载。
+- 启动时会调用钱包余额接口和服务器时间同步接口做连通性校验，失败直接退出。
+
+## 架构
+
+- [main.go](main.go) — 读取配置、创建客户端，按 `-once` 选择立即执行一次或注册 cron。cron 固定 UTC 时区；默认 `0 0 2 * *` 即每月 2 号 00:00。`SkipIfStillRunning` 防止上一轮未结束时重入。
+- [config/](config/) — 运行时读取 JSON（非 embed）。校验 `max_slippage ∈ (0,1)`、`ratios` 非空且每个权重 > 0；资产名统一转大写；`ratios` 填基础资产（如 `BTC`），不接受 `USDT` 或交易对。`schedule` 是 cron 表达式。
+- [spot/rebalance.go](spot/rebalance.go) — 再平衡主流程：
+  1. 拉取 exchangeInfo、买一/卖一价、账户余额；
+  2. 用中间价 `(bid+ask)/2` 计算各配置资产当前价值，`ratios` 按总和归一化得到目标价值；
+  3. 生成卖出/买入计划（超配卖出，低配买入）；
+  4. **先顺序执行全部卖出**；
+  5. 重新查询 USDT 余额，买入预算 = 卖出后 USDT − 卖出前 USDT（只花本轮新增资金），且不超过买入总缺口；
+  6. 按各资产缺口比例分配预算并买入。
+- 滑点保护：每笔下单前调用 `/api/v3/depth`（`limit=depth_limit`）。卖单只累计价格 ≥ 最佳买价 × (1−`max_slippage`) 的买盘深度；买单只累计价格 ≤ 最佳卖价 × (1+`max_slippage`) 的卖盘深度。超出可成交深度部分自动截断；截断后低于 `minQty` / `minNotional` 则跳过该笔。
+- 交易所规则：数量约束优先取 `MARKET_LOT_SIZE`（缺失时用 `LOT_SIZE`）的 `stepSize`/`minQty`/`maxQty`；`minNotional` 取 `NOTIONAL`/`MIN_NOTIONAL` 中较大值；冻结余额计入估值但不能卖出；买入在 `quoteOrderQtyMarketAllowed` 为 true 时用 `quoteOrderQty`，否则按数量下单。
+- [spot/client.go](spot/client.go) — 密钥读取、连通性校验、服务器时间同步；`tradeMu` 保证交易串行。
+- [tools/](tools/) — 按步进/精度向下取整与安全格式化下单参数。
+
+## 测试模式
+
+[spot/rebalance_test.go](spot/rebalance_test.go) 用 `httptest` 模拟币安接口：把 `client.BaseURL` 和 `client.HTTPClient` 指向测试服务器即可，覆盖"先卖后买、忽略未配置资产"的完整流程。纯逻辑（`buildPlans`、`sellableWithinSlippage`、`buyableWithinSlippage`、取整函数）直接单测，无需 mock。测试不会访问真实 API。
+
+## 约定
+
+- 代码注释与日志使用中文；提交信息沿用中文风格。

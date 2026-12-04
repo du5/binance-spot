@@ -1,0 +1,178 @@
+package spot
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/adshao/go-binance/v2"
+)
+
+func TestBuildPlans(t *testing.T) {
+	positions := []*assetPosition{
+		{asset: "BNB", symbol: "BNBUSDT", ratio: 15, free: 30, bid: 1, ask: 1},
+		{asset: "SOL", symbol: "SOLUSDT", ratio: 15, free: 10, bid: 1, ask: 1},
+		{asset: "BTC", symbol: "BTCUSDT", ratio: 35, free: 30, bid: 1, ask: 1},
+		{asset: "ETH", symbol: "ETHUSDT", ratio: 25, free: 20, bid: 1, ask: 1},
+	}
+
+	sells, buys, total := buildPlans(positions)
+	if total != 90 {
+		t.Fatalf("total = %v, want 90", total)
+	}
+	if len(sells) != 1 || sells[0].position.asset != "BNB" || sells[0].quoteAmount != 15 {
+		t.Fatalf("sells = %#v, want only BNB 15", sells)
+	}
+	wantBuys := map[string]float64{"SOL": 5, "BTC": 5, "ETH": 5}
+	if len(buys) != len(wantBuys) {
+		t.Fatalf("buy count = %d, want %d", len(buys), len(wantBuys))
+	}
+	for _, buy := range buys {
+		if buy.quoteAmount != wantBuys[buy.position.asset] {
+			t.Errorf("buy %s = %v, want %v", buy.position.asset, buy.quoteAmount, wantBuys[buy.position.asset])
+		}
+	}
+}
+
+func TestSellableWithinSlippageCapsQuantity(t *testing.T) {
+	bids := []binance.Bid{
+		{Price: "100", Quantity: "1"},
+		{Price: "99.9", Quantity: "1"},
+		{Price: "98.9", Quantity: "10"}, // 超出 1% 滑点
+	}
+
+	quantity, quote, best, err := sellableWithinSlippage(bids, 0.01, 5)
+	if err != nil {
+		t.Fatalf("sellableWithinSlippage: %v", err)
+	}
+	if best != 100 {
+		t.Errorf("best = %v, want 100", best)
+	}
+	if math.Abs(quantity-2) > 1e-12 {
+		t.Errorf("quantity = %v, want 2", quantity)
+	}
+	if math.Abs(quote-199.9) > 1e-9 {
+		t.Errorf("quote = %v, want 199.9", quote)
+	}
+}
+
+func TestBuyableWithinSlippageCapsAmount(t *testing.T) {
+	asks := []binance.Ask{
+		{Price: "100", Quantity: "1"},
+		{Price: "100.5", Quantity: "1"},
+		{Price: "102", Quantity: "10"}, // 超出 1% 滑点
+	}
+
+	quantity, quote, best, err := buyableWithinSlippage(asks, 0.01, 500)
+	if err != nil {
+		t.Fatalf("buyableWithinSlippage: %v", err)
+	}
+	if best != 100 {
+		t.Errorf("best = %v, want 100", best)
+	}
+	if math.Abs(quantity-2) > 1e-12 {
+		t.Errorf("quantity = %v, want 2", quantity)
+	}
+	if math.Abs(quote-200.5) > 1e-9 {
+		t.Errorf("quote = %v, want 200.5", quote)
+	}
+}
+
+func TestRebalanceSellsBeforeBuying(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		orders []string
+		sold   bool
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/exchangeInfo":
+			fmt.Fprint(w, `{"timezone":"UTC","serverTime":1,"symbols":[
+				{"symbol":"BNBUSDT","baseAsset":"BNB","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
+				{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
+				{"symbol":"ETHUSDT","baseAsset":"ETH","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]},
+				{"symbol":"SOLUSDT","baseAsset":"SOL","quoteAsset":"USDT","quoteAssetPrecision":8,"quoteOrderQtyMarketAllowed":true,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1"}]}
+			]}`)
+		case "/api/v3/ticker/bookTicker":
+			fmt.Fprint(w, `[
+				{"symbol":"BNBUSDT","bidPrice":"1","askPrice":"1"},
+				{"symbol":"BTCUSDT","bidPrice":"1","askPrice":"1"},
+				{"symbol":"ETHUSDT","bidPrice":"1","askPrice":"1"},
+				{"symbol":"SOLUSDT","bidPrice":"1","askPrice":"1"}
+			]`)
+		case "/api/v3/depth":
+			fmt.Fprint(w, `{"lastUpdateId":1,"bids":[["1","1000000"]],"asks":[["1","1000000"]]}`)
+		case "/api/v3/account":
+			mu.Lock()
+			usdt := "100"
+			if sold {
+				usdt = "115"
+			}
+			mu.Unlock()
+			fmt.Fprintf(w, `{"balances":[
+				{"asset":"BNB","free":"30","locked":"0"},
+				{"asset":"BTC","free":"30","locked":"0"},
+				{"asset":"ETH","free":"20","locked":"0"},
+				{"asset":"SOL","free":"10","locked":"0"},
+				{"asset":"DOGE","free":"1000000","locked":"0"},
+				{"asset":"USDT","free":"%s","locked":"0"}
+			]}`, usdt)
+		case "/api/v3/order":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse order form: %v", err)
+				return
+			}
+			side := r.Form.Get("side")
+			symbol := r.Form.Get("symbol")
+			mu.Lock()
+			orders = append(orders, side+" "+symbol)
+			if side == string(binance.SideTypeSell) {
+				sold = true
+			}
+			mu.Unlock()
+			fmt.Fprintf(w, `{"symbol":"%s","orderId":1,"status":"FILLED","executedQty":"1","cummulativeQuoteQty":"5"}`, symbol)
+		default:
+			http.Error(w, "unexpected endpoint", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := binance.NewClient("test", "test")
+	client.BaseURL = server.URL
+	client.HTTPClient = server.Client()
+	spotClient := &Spot{Client: client}
+
+	err := spotClient.Rebalance(context.Background(), map[string]float64{
+		"BNB": 15,
+		"SOL": 15,
+		"BTC": 35,
+		"ETH": 25,
+	}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100})
+	if err != nil {
+		t.Fatalf("Rebalance: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(orders) != 4 {
+		t.Fatalf("orders = %v, want one sell followed by three buys", orders)
+	}
+	if orders[0] != "SELL BNBUSDT" {
+		t.Fatalf("first order = %q, want SELL BNBUSDT", orders[0])
+	}
+	for _, order := range orders[1:] {
+		if !strings.HasPrefix(order, "BUY ") {
+			t.Fatalf("orders = %v, found non-buy after sell phase", orders)
+		}
+		if strings.Contains(order, "DOGE") {
+			t.Fatalf("orders = %v, unconfigured DOGE should be ignored", orders)
+		}
+	}
+}

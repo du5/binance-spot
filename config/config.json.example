@@ -1,0 +1,10 @@
+{
+    "schedule": "0 0 2 * *",
+    "max_slippage": 0.005,
+    "depth_limit": 500,
+    "ratios": {
+        "BTC": 40,
+        "ETH": 30,
+        "SOL": 30
+    }
+}
