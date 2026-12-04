@@ -2,22 +2,27 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"binance-spot/config"
 	"binance-spot/spot"
+	"binance-spot/store"
+	"binance-spot/web"
 
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/robfig/cron/v3"
 )
 
 func main() {
-	configPath := flag.String("config", "config.json", "配置文件路径")
+	configPath := flag.String("config", "config/config.json", "配置文件路径")
 	once := flag.Bool("once", false, "立即执行一次再平衡后退出")
 	flag.Parse()
 
@@ -26,10 +31,18 @@ func main() {
 		log.Fatalf("加载配置失败: %v", err)
 	}
 
+	recordStore, err := store.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatalf("打开再平衡数据库失败: %v", err)
+	}
+	defer recordStore.Close()
+	log.Printf("再平衡记录数据库: %s", cfg.DBPath)
+
 	client, err := spot.NewSpotClient()
 	if err != nil {
 		log.Fatalf("创建币安客户端失败: %v", err)
 	}
+	client.SetRecorder(recordStore)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -45,6 +58,21 @@ func main() {
 		}
 		return
 	}
+
+	webServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           web.New(recordStore).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		log.Printf("Web 看板已启动: http://%s", displayAddr(cfg.ListenAddr))
+		if err := webServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("Web 服务启动失败: %v", err)
+		}
+	}()
 
 	rebalanceCron := cron.New(
 		cron.WithLocation(time.UTC),
@@ -68,4 +96,17 @@ func main() {
 
 	<-ctx.Done()
 	log.Printf("收到退出信号, 停止调度")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := webServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("关闭 Web 服务失败: %v", err)
+	}
+}
+
+func displayAddr(addr string) string {
+	if strings.HasPrefix(addr, ":") {
+		return "localhost" + addr
+	}
+	return addr
 }

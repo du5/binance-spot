@@ -262,7 +262,7 @@ func TestExecuteSellContinuesAfterTruncation(t *testing.T) {
 		stepSize: 0.001, minQty: 0.001, minNotional: 0.5, qtyPrecision: 3,
 		tickSize: 0.001, pricePrecision: 3,
 	}
-	spotClient.executeSell(context.Background(), tradePlan{position: position, quoteAmount: 15}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil)
+	spotClient.executeSell(context.Background(), tradePlan{position: position, quoteAmount: 15}, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil, nil)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -322,7 +322,7 @@ func TestExecuteBuyContinuesAfterTruncation(t *testing.T) {
 		stepSize: 0.001, minQty: 0.001, minNotional: 1, qtyPrecision: 3,
 		tickSize: 0.001, pricePrecision: 3,
 	}
-	spotClient.executeBuy(context.Background(), position, 15, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil)
+	spotClient.executeBuy(context.Background(), position, 15, RebalanceOptions{MaxSlippage: 0.01, DepthLimit: 100}, nil, nil)
 
 	mu.Lock()
 	defer mu.Unlock()

@@ -7,13 +7,21 @@ import (
 	"os"
 	"sync"
 
+	"binance-spot/store"
+
 	"github.com/adshao/go-binance/v2"
 )
 
 // Spot 封装币安现货客户端, 所有交易通过 mu 串行执行。
 type Spot struct {
 	*binance.Client
-	mu sync.Mutex
+	mu       sync.Mutex
+	recorder store.Recorder
+}
+
+// SetRecorder 设置再平衡记录器; 传 nil 表示不记录。
+func (s *Spot) SetRecorder(recorder store.Recorder) {
+	s.recorder = recorder
 }
 
 // NewSpotClient 从环境变量读取密钥并创建客户端。

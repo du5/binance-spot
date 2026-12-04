@@ -2,6 +2,8 @@
     "schedule": "0 0 2 * *",
     "max_slippage": 0.005,
     "depth_limit": 500,
+    "db_path": "rebalance.db",
+    "listen_addr": ":8080",
     "ratios": {
         "BTC": 40,
         "ETH": 25,

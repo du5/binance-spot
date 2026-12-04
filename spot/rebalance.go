@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"binance-spot/store"
 	"binance-spot/tools"
 
 	"github.com/adshao/go-binance/v2"
@@ -84,6 +85,8 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 		opts.DepthLimit = 500
 	}
 
+	run := s.startRun(ctx)
+
 	// 再平衡期间订阅订单薄, 用 WSS 行情替代 bookTicker / depth 的 REST 轮询;
 	// 订阅失败或超时则回退 REST, 不影响交易流程。
 	symbols := cryptoSymbols(ratios)
@@ -104,16 +107,20 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 
 	snapshot, err := s.loadPortfolio(ctx, ratios, market)
 	if err != nil {
+		run.finish(0, 0, "failed", err.Error())
 		return err
 	}
 
 	sells, buys, totalValue, targetUsdtValue, weightTotal := buildPlans(snapshot)
+	run.recordSnapshot(totalValue, snapshot.usdtFree, snapshot, weightTotal)
 	if totalValue <= 0 {
 		log.Printf("跳过再平衡: 配置的资产当前没有价值")
+		run.finish(snapshot.usdtFree, 0, "skipped", "配置的资产当前没有价值")
 		return nil
 	}
 	if len(sells) == 0 && len(buys) == 0 {
 		log.Printf("资产比例已达标, 无需交易")
+		run.finish(snapshot.usdtFree, 0, "skipped", "资产比例已达标")
 		return nil
 	}
 
@@ -133,12 +140,14 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 
 	// 必须先完成全部卖出, 用卖出所得补足低配资产和 USDT 目标。
 	for _, plan := range sells {
-		s.executeSell(ctx, plan, opts, market)
+		s.executeSell(ctx, plan, opts, market, run)
 	}
 
 	usdtFreeAfter, err := s.getFreeBalance(ctx, quoteAsset)
 	if err != nil {
-		return fmt.Errorf("卖出后查询 %s 余额失败: %w", quoteAsset, err)
+		err = fmt.Errorf("卖出后查询 %s 余额失败: %w", quoteAsset, err)
+		run.finish(0, 0, "failed", err.Error())
+		return err
 	}
 
 	var buyBudget float64
@@ -159,16 +168,108 @@ func (s *Spot) Rebalance(ctx context.Context, ratios map[string]float64, opts Re
 	}
 	if buyBudget <= 0 || totalBuyNeed <= 0 {
 		log.Printf("卖出阶段结束: 没有可用于买入的 %s 预算", quoteAsset)
+		run.finish(usdtFreeAfter, 0, "completed", "")
 		return nil
 	}
 
 	log.Printf("卖出阶段结束: 可用于买入的 %s 预算 %.2f", quoteAsset, buyBudget)
 	for _, plan := range buys {
 		allocated := buyBudget * plan.quoteAmount / totalBuyNeed
-		s.executeBuy(ctx, plan.position, allocated, opts, market)
+		s.executeBuy(ctx, plan.position, allocated, opts, market, run)
 	}
 	log.Printf("再平衡完成: 买入预算 %.2f %s", buyBudget, quoteAsset)
+	run.finish(usdtFreeAfter, buyBudget, "completed", "")
 	return nil
+}
+
+// rebalanceRun 负责把一次再平衡的进度写入记录器; 未配置记录器时所有方法为空操作。
+type rebalanceRun struct {
+	recorder store.Recorder
+	id       int64
+}
+
+func (s *Spot) startRun(ctx context.Context) *rebalanceRun {
+	if s.recorder == nil {
+		return nil
+	}
+	id, err := s.recorder.StartRebalance(ctx, time.Now().UTC())
+	if err != nil {
+		log.Printf("记录再平衡开始失败: %v", err)
+		return nil
+	}
+	return &rebalanceRun{recorder: s.recorder, id: id}
+}
+
+func (r *rebalanceRun) recordSnapshot(totalValue, usdtBefore float64, snapshot *portfolioSnapshot, weightTotal float64) {
+	if r == nil || r.recorder == nil {
+		return
+	}
+	positions := make([]store.PositionRecord, 0, len(snapshot.positions))
+	for _, position := range snapshot.positions {
+		currentValue := (position.free + position.locked) * position.midPrice()
+		targetValue := 0.0
+		if weightTotal > 0 {
+			targetValue = totalValue * position.ratio / weightTotal
+		}
+		positions = append(positions, store.PositionRecord{
+			Asset:        position.asset,
+			Symbol:       position.symbol,
+			Ratio:        position.ratio,
+			Free:         position.free,
+			Locked:       position.locked,
+			Bid:          position.bid,
+			Ask:          position.ask,
+			CurrentValue: currentValue,
+			TargetValue:  targetValue,
+		})
+	}
+	// USDT 参与比例时也作为现金持仓记录, 便于看板完整展示目标仓位。
+	if snapshot.usdtRatio > 0 {
+		usdtValue := snapshot.usdtFree + snapshot.usdtLocked
+		targetValue := 0.0
+		if weightTotal > 0 {
+			targetValue = totalValue * snapshot.usdtRatio / weightTotal
+		}
+		positions = append(positions, store.PositionRecord{
+			Asset:        quoteAsset,
+			Symbol:       quoteAsset,
+			Ratio:        snapshot.usdtRatio,
+			Free:         snapshot.usdtFree,
+			Locked:       snapshot.usdtLocked,
+			Bid:          1,
+			Ask:          1,
+			CurrentValue: usdtValue,
+			TargetValue:  targetValue,
+		})
+	}
+
+	recordCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := r.recorder.RecordSnapshot(recordCtx, r.id, totalValue, usdtBefore, positions); err != nil {
+		log.Printf("记录持仓快照失败: %v", err)
+	}
+}
+
+func (r *rebalanceRun) recordOrder(order store.OrderRecord) {
+	if r == nil || r.recorder == nil {
+		return
+	}
+	recordCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := r.recorder.RecordOrder(recordCtx, r.id, order); err != nil {
+		log.Printf("记录订单失败: %v", err)
+	}
+}
+
+func (r *rebalanceRun) finish(usdtAfter, buyBudget float64, status, errMsg string) {
+	if r == nil || r.recorder == nil {
+		return
+	}
+	recordCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := r.recorder.FinishRebalance(recordCtx, r.id, usdtAfter, buyBudget, status, errMsg); err != nil {
+		log.Printf("记录再平衡结束失败: %v", err)
+	}
 }
 
 // loadPortfolio 拉取交易规则、行情与余额。USDT 作为现金资产单独处理, 不计入 positions。
@@ -402,7 +503,7 @@ func buildPlans(snapshot *portfolioSnapshot) (sells, buys []tradePlan, totalValu
 }
 
 // executeSell 以滑点边界为限价 (IOC) 卖出计划数量; 被截断或部分成交时等待后重新查询深度继续。
-func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOptions, market *marketStream) {
+func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOptions, market *marketStream, run *rebalanceRun) {
 	position := plan.position
 	remaining := plan.quoteAmount / position.bid
 	if remaining > position.free {
@@ -461,15 +562,30 @@ func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOp
 			NewOrderRespType(binance.NewOrderRespTypeFULL).
 			Do(ctx)
 		if err != nil {
+			run.recordOrder(store.OrderRecord{
+				CreatedAt: time.Now().UTC(), Symbol: position.symbol, Side: "SELL",
+				LimitPrice: limitPrice, Quantity: quantity, Status: "ERROR", Error: err.Error(),
+			})
 			log.Printf("卖出 %s 失败, 数量 %.12f, 限价 %.8f: %v", position.symbol, quantity, limitPrice, err)
 			return
 		}
 
 		executed, err := parseNonNegativeFloat(response.ExecutedQuantity)
 		if err != nil {
+			run.recordOrder(store.OrderRecord{
+				CreatedAt: time.Now().UTC(), Symbol: position.symbol, Side: "SELL",
+				OrderID: response.OrderID, LimitPrice: limitPrice, Quantity: quantity,
+				Status: "ERROR", Error: fmt.Sprintf("异常成交数量 %q", response.ExecutedQuantity),
+			})
 			log.Printf("卖出 %s 返回异常成交数量 %q, 停止继续卖出", position.symbol, response.ExecutedQuantity)
 			return
 		}
+		quoteAmount, _ := parseNonNegativeFloat(response.CummulativeQuoteQuantity)
+		run.recordOrder(store.OrderRecord{
+			CreatedAt: time.Now().UTC(), Symbol: position.symbol, Side: "SELL",
+			OrderID: response.OrderID, LimitPrice: limitPrice, Quantity: quantity,
+			ExecutedQty: executed, QuoteAmount: quoteAmount, Status: string(response.Status),
+		})
 		remaining -= executed
 		if executed > 0 {
 			log.Printf("卖出 %s 成功: 数量 %s, 获得 %s %s, 订单号 %d",
@@ -494,7 +610,7 @@ func (s *Spot) executeSell(ctx context.Context, plan tradePlan, opts RebalanceOp
 }
 
 // executeBuy 以滑点边界为限价 (IOC) 买入; 被截断或部分成交时等待后重新查询深度继续。
-func (s *Spot) executeBuy(ctx context.Context, position *assetPosition, quoteAmount float64, opts RebalanceOptions, market *marketStream) {
+func (s *Spot) executeBuy(ctx context.Context, position *assetPosition, quoteAmount float64, opts RebalanceOptions, market *marketStream, run *rebalanceRun) {
 	remaining := quoteAmount
 	if remaining <= 0 {
 		return
@@ -547,15 +663,30 @@ func (s *Spot) executeBuy(ctx context.Context, position *assetPosition, quoteAmo
 			NewOrderRespType(binance.NewOrderRespTypeFULL).
 			Do(ctx)
 		if err != nil {
+			run.recordOrder(store.OrderRecord{
+				CreatedAt: time.Now().UTC(), Symbol: position.symbol, Side: "BUY",
+				LimitPrice: limitPrice, Quantity: quantity, Status: "ERROR", Error: err.Error(),
+			})
 			log.Printf("买入 %s 失败, 数量 %.12f, 限价 %.8f: %v", position.symbol, quantity, limitPrice, err)
 			return
 		}
 
 		spent, err := parseNonNegativeFloat(response.CummulativeQuoteQuantity)
 		if err != nil {
+			run.recordOrder(store.OrderRecord{
+				CreatedAt: time.Now().UTC(), Symbol: position.symbol, Side: "BUY",
+				OrderID: response.OrderID, LimitPrice: limitPrice, Quantity: quantity,
+				Status: "ERROR", Error: fmt.Sprintf("异常成交金额 %q", response.CummulativeQuoteQuantity),
+			})
 			log.Printf("买入 %s 返回异常成交金额 %q, 停止继续买入", position.symbol, response.CummulativeQuoteQuantity)
 			return
 		}
+		executedQty, _ := parseNonNegativeFloat(response.ExecutedQuantity)
+		run.recordOrder(store.OrderRecord{
+			CreatedAt: time.Now().UTC(), Symbol: position.symbol, Side: "BUY",
+			OrderID: response.OrderID, LimitPrice: limitPrice, Quantity: quantity,
+			ExecutedQty: executedQty, QuoteAmount: spent, Status: string(response.Status),
+		})
 		remaining -= spent
 		if spent > 0 {
 			log.Printf("买入 %s 成功: 数量 %s, 花费 %s %s, 订单号 %d",

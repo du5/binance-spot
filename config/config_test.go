@@ -28,6 +28,12 @@ func TestLoadAppliesDefaultsAndNormalizesAssets(t *testing.T) {
 	if cfg.DepthLimit != DefaultDepthLimit {
 		t.Errorf("DepthLimit = %d, want %d", cfg.DepthLimit, DefaultDepthLimit)
 	}
+	if cfg.DBPath != DefaultDBPath {
+		t.Errorf("DBPath = %q, want %q", cfg.DBPath, DefaultDBPath)
+	}
+	if cfg.ListenAddr != DefaultListenAddr {
+		t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, DefaultListenAddr)
+	}
 	if cfg.Ratios["BTC"] != 40 || cfg.Ratios["ETH"] != 60 {
 		t.Errorf("Ratios = %#v, want BTC=40 ETH=60", cfg.Ratios)
 	}

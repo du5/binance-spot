@@ -11,8 +11,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cp config/config.json.example config/config.json   # 首次运行; config.json 已被 gitignore
 go build ./...
-go run . --config config.json         # 常驻, 按 cron 调度
-go run . --config config.json -once   # 立即执行一次后退出, 用于手动验证
+go run .                              # 常驻, 默认读取 config/config.json; 看板默认 http://localhost:8080
+go run . -once                        # 立即执行一次后退出, 用于手动验证 (不启动看板, 但会写库)
 go test ./...
 go test ./spot -run TestRebalanceSellsBeforeBuying -v   # 运行单个测试
 go vet ./...
@@ -24,7 +24,7 @@ go vet ./...
 ## 架构
 
 - [main.go](main.go) — 读取配置、创建客户端，按 `-once` 选择立即执行一次或注册 cron。cron 固定 UTC 时区；默认 `0 0 2 * *` 即每月 2 号 00:00。`SkipIfStillRunning` 防止上一轮未结束时重入。
-- [config/](config/) — 运行时读取 JSON（非 embed）。校验 `max_slippage ∈ (0,1)`、`ratios` 非空且每个权重 > 0；资产名统一转大写；`ratios` 填基础资产（如 `BTC`），可包含 `USDT`（作为现金资产按 1:1 计价）；不接受形如 `BTCUSDT` 的交易对。`schedule` 是 cron 表达式。
+- [config/](config/) — 运行时读取 JSON（非 embed）。校验 `max_slippage ∈ (0,1)`、`ratios` 非空且每个权重 > 0；资产名统一转大写；`ratios` 填基础资产（如 `BTC`），可包含 `USDT`（作为现金资产按 1:1 计价）；不接受形如 `BTCUSDT` 的交易对。`schedule` 是 cron 表达式；`db_path` 默认 `rebalance.db`；`listen_addr` 默认 `:8080`。
 - [spot/rebalance.go](spot/rebalance.go) — 再平衡主流程：
   1. 拉取 exchangeInfo、买一/卖一价、账户余额；
   2. 用中间价 `(bid+ask)/2` 计算各配置资产当前价值（配置了 USDT 时按 1:1 计入组合总值），`ratios` 按总和（含 USDT 权重）归一化得到目标价值；
@@ -35,8 +35,10 @@ go vet ./...
 - 滑点保护与下单：每笔下单前获取最新订单薄（优先 WSS 20 档缓存，过期或失败回退 REST `/api/v3/depth`，`limit=depth_limit`）。卖单限价 = 最佳买价 × (1−`max_slippage`)，按 `tickSize` **向上取整**；买单限价 = 最佳卖价 × (1+`max_slippage`)，按 `tickSize` **向下取整**。只用限价内深度计算数量，以 `timeInForce=IOC` 下单，成交价不会劣于限价；IOC 未成交部分自动撤销。被截断或部分成交后等待 1 秒重新查询最新深度继续执行（买卖相同，单计划最多 60 轮）；剩余低于 `minQty` / `minNotional` 或达到轮数上限时结束，留待下次再平衡。
 - 交易所规则：统一使用限价单，数量约束取 `LOT_SIZE` 的 `stepSize`/`minQty`/`maxQty`（`MARKET_LOT_SIZE` 不再使用），价格按 `PRICE_FILTER.tickSize` 取整；`minNotional` 取 `NOTIONAL`/`MIN_NOTIONAL` 中较大值，并按限价 × 数量校验；限价单不支持 `quoteOrderQty`，买入按数量下单且数量受剩余预算约束；冻结余额计入估值但不能卖出。
 - 行情来源：再平衡开始时按交易对订阅 `<symbol>@depth20@100ms` WSS 部分深度，本地缓存最新盘口；买一/卖一与下单前深度优先用缓存，快照超过 3 秒未更新或订阅失败/超时（5 秒）则回退 REST（`depth_limit` 仅作用于回退）。`exchangeInfo`、账户余额、下单仍走 REST（无 WS 等价接口或收益不足）。订阅在本次再平衡结束后关闭，不会常驻。
-- [spot/client.go](spot/client.go) — 密钥读取、连通性校验、服务器时间同步；`tradeMu` 保证交易串行。
+- [spot/client.go](spot/client.go) — 密钥读取、连通性校验、服务器时间同步；`tradeMu` 保证交易串行；`SetRecorder` 注入持久化记录器。
 - [spot/market.go](spot/market.go) — 再平衡期间的 WSS 部分深度缓存（20 档、100ms），供估值与滑点检查使用。
+- [store/](store/) — SQLite 持久化（`modernc.org/sqlite`，纯 Go，无需 CGO）。每次再平衡写入 `rebalances`（汇总）、`rebalance_positions`（持仓快照）、`orders`（实际提交的订单）三张表；通过 `store.Recorder` 接口由 spot 包调用。数据库路径由 `db_path` 配置，已加入 `.gitignore`。
+- [web/](web/) — 内嵌单页看板 `index.html`（`go:embed`）。`GET /api/rebalances` 返回全部再平衡数据（含持仓与订单），`GET /` 返回看板页面。看板服务与交易共用同一进程，默认监听 `:8080`；绑定所有网卡，公网部署时应改为 `127.0.0.1:8080` 或在前置反向代理上做鉴权。
 - [tools/](tools/) — 按步进/精度向下取整与安全格式化下单参数。
 
 ## 测试模式

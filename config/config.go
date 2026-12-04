@@ -12,6 +12,10 @@ const (
 	DefaultSchedule = "0 0 2 * *"
 	// DefaultDepthLimit 为查询订单薄时使用的档位数量。
 	DefaultDepthLimit = 500
+	// DefaultDBPath 是再平衡记录的 SQLite 数据库路径。
+	DefaultDBPath = "rebalance.db"
+	// DefaultListenAddr 是看板 HTTP 服务监听地址。
+	DefaultListenAddr = ":8080"
 	quoteAsset        = "USDT"
 )
 
@@ -23,6 +27,10 @@ type Config struct {
 	MaxSlippage float64 `json:"max_slippage"`
 	// DepthLimit 是下单前查询订单薄的档位数量。
 	DepthLimit int `json:"depth_limit"`
+	// DBPath 是再平衡记录 SQLite 数据库的路径。
+	DBPath string `json:"db_path"`
+	// ListenAddr 是 Web 看板的监听地址, 例如 ":8080" 或 "127.0.0.1:8080"。
+	ListenAddr string `json:"listen_addr"`
 	// Ratios 是基础资产到目标权重的映射, 例如 {"BTC": 40, "ETH": 60}。
 	Ratios map[string]float64 `json:"ratios"`
 }
@@ -47,6 +55,12 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.DepthLimit <= 0 {
 		cfg.DepthLimit = DefaultDepthLimit
+	}
+	if cfg.DBPath == "" {
+		cfg.DBPath = DefaultDBPath
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = DefaultListenAddr
 	}
 
 	ratios := make(map[string]float64, len(cfg.Ratios))
