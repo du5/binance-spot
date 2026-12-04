@@ -16,6 +16,10 @@ go run . -once                        # 立即执行一次后退出, 用于手�
 go test ./...
 go test ./spot -run TestRebalanceSellsBeforeBuying -v   # 运行单个测试
 go vet ./...
+
+# 清仓: 把所有可用资产卖出为 USDT (独立命令, 会真实下单)
+go run ./cmd/liquidate -dry-run    # 只预览将卖出的资产
+go run ./cmd/liquidate             # 执行清仓
 ```
 
 - `API_KEY` / `SECRET_KEY` 环境变量必填，`.env` 通过 `godotenv/autoload` 自动加载。
@@ -39,6 +43,7 @@ go vet ./...
 - [spot/market.go](spot/market.go) — 再平衡期间的 WSS 部分深度缓存（20 档、100ms），供估值与滑点检查使用。
 - [store/](store/) — SQLite 持久化（`modernc.org/sqlite`，纯 Go，无需 CGO）。每次再平衡写入 `rebalances`（汇总）、`rebalance_positions`（持仓快照）、`orders`（实际提交的订单）三张表；通过 `store.Recorder` 接口由 spot 包调用。数据库路径由 `db_path` 配置，已加入 `.gitignore`。
 - [web/](web/) — 内嵌单页看板 `index.html`（`go:embed`）。`GET /api/rebalances` 返回全部再平衡数据（含持仓与订单），`GET /` 返回看板页面。看板服务与交易共用同一进程，默认监听 `:8080`；绑定所有网卡，公网部署时应改为 `127.0.0.1:8080` 或在前置反向代理上做鉴权。
+- [cmd/liquidate/](cmd/liquidate/) — 独立清仓命令，调用 `spot.LiquidateAll`：卖出所有可用余额且有 `TRADING` 状态 `<资产>USDT` 交易对的资产。沿用 LIMIT + IOC、滑点边界、1 秒续单逻辑；冻结余额、无 USDT 交易对、低于交易所最小值的资产会被跳过。`-dry-run` 只预览不下单。清仓目前只写日志，不写入再平衡数据库；不要与主程序同时运行。
 - [tools/](tools/) — 按步进/精度向下取整与安全格式化下单参数。
 
 ## 测试模式
