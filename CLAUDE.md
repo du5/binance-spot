@@ -23,6 +23,10 @@ go run ./cmd/ed25519keygen
 # 清仓: 把所有可用资产卖出为 USDT (独立命令, 会真实下单)
 go run ./cmd/liquidate -dry-run    # 只预览将卖出的资产
 go run ./cmd/liquidate             # 执行清仓
+
+# BSC 钱包扫描 + sweep (独立常驻命令; 配置来自 .env 的 SWEEP_* 变量)
+SWEEP_DRY_RUN=true go run ./cmd/sweep   # 只打印满足门槛的 sweep, 不发交易
+go run ./cmd/sweep                      # 实际发送零 gas 交易
 ```
 
 - 密钥通过环境变量配置，`.env` 由 `godotenv/autoload` 自动加载（模板见 `.env.example`）：
@@ -31,6 +35,7 @@ go run ./cmd/liquidate             # 执行清仓
   - `SECRET_KEY`：HMAC secret 或内联 PEM 私钥
   - `KEY_TYPE`：`ed25519` / `rsa` / `hmac`；留空时根据私钥格式自动识别
 - 生成 Ed25519 密钥：`go run ./cmd/ed25519keygen`，把输出的公钥粘贴到币安 API Key 创建页（类型选 Ed25519），私钥文件不要提交到版本库。
+- BSC sweep 使用独立的 `SWEEP_*` 环境变量（见 `cmd/sweep/README.md`），同样从 `.env` 自动加载。
 - 启动时会调用钱包余额接口和服务器时间同步接口做连通性校验，失败直接退出。
 
 ## 架构
@@ -52,6 +57,7 @@ go run ./cmd/liquidate             # 执行清仓
 - [store/](store/) — SQLite 持久化（`modernc.org/sqlite`，纯 Go，无需 CGO）。每次再平衡写入 `rebalances`（汇总）、`rebalance_positions`（持仓快照）、`orders`（实际提交的订单）三张表；通过 `store.Recorder` 接口由 spot 包调用。数据库路径由 `db_path` 配置，已加入 `.gitignore`。
 - [web/](web/) — 内嵌单页看板 `index.html`（`go:embed`）。`GET /api/rebalances` 返回全部再平衡数据（含持仓与订单），`GET /` 返回看板页面。看板服务与交易共用同一进程，默认监听 `:8080`；绑定所有网卡，公网部署时应改为 `127.0.0.1:8080` 或在前置反向代理上做鉴权。
 - [cmd/liquidate/](cmd/liquidate/) — 独立清仓命令，调用 `spot.LiquidateAll`：卖出所有可用余额且有 `TRADING` 状态 `<资产>USDT` 交易对的资产。沿用 LIMIT + IOC、滑点边界、1 秒续单逻辑；冻结余额、无 USDT 交易对、低于交易所最小值的资产会被跳过。`-dry-run` 只预览不下单。清仓目前只写日志，不写入再平衡数据库；不要与主程序同时运行。
+- [cmd/sweep/](cmd/sweep/) — BSC EIP-7702 零 gas sweep 监听器（独立常驻进程）。订阅 `newHeads`，按 `SWEEP_ADDRESSES` 中的地址读取 BNB/token 余额，达到门槛时通过 `SWEEP_PRIVATE_KEY`（relayer）调用委托合约的 `sweepBNB` / `sweepToken(s)`，把资金转到 `SWEEP_COLLECTOR`。全部配置来自环境变量（`SWEEP_ADDRESSES` / `SWEEP_TOKENS` / `SWEEP_PRIVATE_KEY` / `SWEEP_RPC` / `SWEEP_COLLECTOR` / `SWEEP_DRY_RUN`），并由 `godotenv/autoload` 自动加载 `.env`。主程序不会自动启动它，需要单独后台运行（`nohup` 或 systemd）。
 - [tools/](tools/) — 按步进/精度向下取整与安全格式化下单参数。
 
 ## 测试模式

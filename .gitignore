@@ -7,3 +7,4 @@ config.json
 *.db-wal
 *.db-shm
 ed25519-*.pem
+sweep/pk.txt
