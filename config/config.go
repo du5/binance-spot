@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 const (
@@ -16,7 +17,9 @@ const (
 	DefaultDBPath = "rebalance.db"
 	// DefaultListenAddr 是看板 HTTP 服务监听地址。
 	DefaultListenAddr = ":8080"
-	quoteAsset        = "USDT"
+	// DefaultDeviationCheckInterval 是阈值再平衡的默认检查间隔。
+	DefaultDeviationCheckInterval = "1m"
+	quoteAsset                    = "USDT"
 )
 
 // Config 为再平衡配置。
@@ -31,6 +34,10 @@ type Config struct {
 	DBPath string `json:"db_path"`
 	// ListenAddr 是 Web 看板的监听地址, 例如 ":8080" 或 "127.0.0.1:8080"。
 	ListenAddr string `json:"listen_addr"`
+	// DeviationThreshold 是触发全组合再平衡的最大允许偏离（百分点），0 表示关闭该策略。
+	DeviationThreshold float64 `json:"deviation_threshold"`
+	// DeviationCheckInterval 是偏离检查间隔，Go duration 字符串，默认 "1m"。
+	DeviationCheckInterval string `json:"deviation_check_interval"`
 	// Ratios 是基础资产到目标权重的映射, 例如 {"BTC": 40, "ETH": 60}。
 	Ratios map[string]float64 `json:"ratios"`
 }
@@ -61,6 +68,16 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = DefaultListenAddr
+	}
+	if cfg.DeviationThreshold < 0 || cfg.DeviationThreshold >= 100 {
+		return nil, fmt.Errorf("deviation_threshold 必须在 [0, 100) 之间, 当前为 %v", cfg.DeviationThreshold)
+	}
+	if cfg.DeviationCheckInterval == "" {
+		cfg.DeviationCheckInterval = DefaultDeviationCheckInterval
+	}
+	interval, err := time.ParseDuration(cfg.DeviationCheckInterval)
+	if err != nil || interval <= 0 {
+		return nil, fmt.Errorf("deviation_check_interval 必须是正的时间间隔 (如 1m), 当前为 %q", cfg.DeviationCheckInterval)
 	}
 
 	ratios := make(map[string]float64, len(cfg.Ratios))

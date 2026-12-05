@@ -4,6 +4,8 @@
     "depth_limit": 500,
     "db_path": "rebalance.db",
     "listen_addr": ":8080",
+    "deviation_threshold": 5,
+    "deviation_check_interval": "1m",
     "ratios": {
         "BTC": 40,
         "ETH": 25,
