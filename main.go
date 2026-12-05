@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -60,7 +61,8 @@ func main() {
 	}
 
 	webApp := web.New(recordStore)
-	go monitorAllocation(ctx, client, cfg, opts, webApp)
+	allocationCron := startAllocationMonitor(ctx, client, cfg, opts, webApp)
+	defer allocationCron.Stop()
 
 	webServer := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -107,26 +109,29 @@ func main() {
 	}
 }
 
-// monitorAllocation 定期生成资产配置快照并推送到 Web 看板; 最大偏离超过阈值时触发一次全组合再平衡。
-func monitorAllocation(ctx context.Context, client *spot.Spot, cfg *config.Config, opts spot.RebalanceOptions, publisher *web.Server) {
-	interval, err := time.ParseDuration(cfg.DeviationCheckInterval)
-	if err != nil {
-		log.Printf("持仓检查间隔无效, 资产配置监控未启动: %v", err)
-		return
-	}
-	log.Printf("资产配置监控已启动: 检查间隔 %s, 偏离阈值 %.2f%%", interval, cfg.DeviationThreshold)
+// startAllocationMonitor 按 cron (UTC) 生成资产配置快照并推送到 Web 看板;
+// 最大偏离超过阈值时触发一次全组合再平衡。启动时先做一次只读检查, 避免重启即交易,
+// 同时让看板在首个计划时间点之前也有数据。
+func startAllocationMonitor(ctx context.Context, client *spot.Spot, cfg *config.Config, opts spot.RebalanceOptions, publisher *web.Server) *cron.Cron {
+	log.Printf("资产配置监控已启动: 检查计划 %s (UTC), 偏离阈值 %.2f%%", cfg.DeviationCheckSchedule, cfg.DeviationThreshold)
 
-	armed := true
-	check := func() {
+	var (
+		checkMu sync.Mutex
+		armed   = true
+	)
+	check := func(allowRebalance bool) {
+		checkMu.Lock()
+		defer checkMu.Unlock()
+
 		allocation, err := client.ComputeAllocation(ctx, cfg.Ratios, cfg.DeviationThreshold)
 		if err != nil {
 			log.Printf("检查资产配置失败: %v", err)
 			return
 		}
-		allocation.CheckInterval = cfg.DeviationCheckInterval
+		allocation.CheckSchedule = cfg.DeviationCheckSchedule
 		publisher.SetAllocation(allocation)
 
-		if cfg.DeviationThreshold <= 0 {
+		if !allowRebalance || cfg.DeviationThreshold <= 0 {
 			return
 		}
 		if allocation.MaxDeviation <= cfg.DeviationThreshold {
@@ -147,17 +152,16 @@ func monitorAllocation(ctx context.Context, client *spot.Spot, cfg *config.Confi
 		armed = false
 	}
 
-	check()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			check()
-		}
+	scheduler := cron.New(
+		cron.WithLocation(time.UTC),
+		cron.WithChain(cron.SkipIfStillRunning(cron.DefaultLogger)),
+	)
+	if _, err := scheduler.AddFunc(cfg.DeviationCheckSchedule, func() { check(true) }); err != nil {
+		log.Fatalf("无效的偏离检查 cron 表达式 %q: %v", cfg.DeviationCheckSchedule, err)
 	}
+	scheduler.Start()
+	go check(false)
+	return scheduler
 }
 
 func displayAddr(addr string) string {

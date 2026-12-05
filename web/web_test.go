@@ -87,7 +87,7 @@ func TestAllocationAPI(t *testing.T) {
 		TotalValue:    100,
 		MaxDeviation:  3.5,
 		Threshold:     5,
-		CheckInterval: "1m",
+		CheckSchedule: "0 0 * * *",
 		Rows: []spot.AllocationRow{
 			{Asset: "BTC", Symbol: "BTCUSDT", TargetWeight: 50, CurrentWeight: 53.5, Deviation: 3.5, Price: 100, Free: 0.5, CurrentValue: 50, TargetValue: 50, GapValue: 0},
 		},
@@ -104,7 +104,7 @@ func TestAllocationAPI(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &allocation); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if allocation.MaxDeviation != 3.5 || allocation.CheckInterval != "1m" || len(allocation.Rows) != 1 {
+	if allocation.MaxDeviation != 3.5 || allocation.CheckSchedule != "0 0 * * *" || len(allocation.Rows) != 1 {
 		t.Fatalf("allocation = %#v", allocation)
 	}
 }

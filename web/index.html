@@ -252,6 +252,12 @@
   function price(value) { return num(value, 8); }
   function pct(value) { return num(value, 2) + "%"; }
 
+  function scheduleLabel(schedule) {
+    if (!schedule) return "-";
+    if (schedule === "0 0 * * *") return "每天 00:00 UTC";
+    return schedule + " (UTC)";
+  }
+
   function fmtTime(iso) {
     if (!iso) return "-";
     var date = new Date(iso);
@@ -438,7 +444,7 @@
         "<div><span>组合总值</span><strong>" + num(data.total_value) + " USDT</strong></div>" +
         "<div><span>最大偏离</span><strong>" + num(maxDeviation) + " pp</strong></div>" +
         "<div><span>触发阈值</span><strong>" + (threshold > 0 ? num(threshold) + " pp" : "已关闭") + "</strong></div>" +
-        "<div><span>检查间隔</span><strong>" + esc(data.check_interval || "-") + "</strong></div>" +
+        "<div><span>检查计划</span><strong>" + esc(scheduleLabel(data.check_schedule)) + "</strong></div>" +
       "</div>" +
       '<div class="table-wrap"><table><thead><tr>' +
         "<th>资产</th><th class='num'>目标权重</th><th class='num'>当前权重</th><th class='num'>偏离</th>" +

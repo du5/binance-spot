@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 )
 
 const (
@@ -17,8 +16,8 @@ const (
 	DefaultDBPath = "rebalance.db"
 	// DefaultListenAddr 是看板 HTTP 服务监听地址。
 	DefaultListenAddr = ":8080"
-	// DefaultDeviationCheckInterval 是阈值再平衡的默认检查间隔。
-	DefaultDeviationCheckInterval = "1m"
+	// DefaultDeviationCheckSchedule 是偏移检查的默认 cron 表达式 (UTC 每天 00:00)。
+	DefaultDeviationCheckSchedule = "0 0 * * *"
 	quoteAsset                    = "USDT"
 )
 
@@ -36,8 +35,8 @@ type Config struct {
 	ListenAddr string `json:"listen_addr"`
 	// DeviationThreshold 是触发全组合再平衡的最大允许偏离（百分点），0 表示关闭该策略。
 	DeviationThreshold float64 `json:"deviation_threshold"`
-	// DeviationCheckInterval 是偏离检查间隔，Go duration 字符串，默认 "1m"。
-	DeviationCheckInterval string `json:"deviation_check_interval"`
+	// DeviationCheckSchedule 是偏移检查的 cron 表达式（UTC），默认每天 00:00。
+	DeviationCheckSchedule string `json:"deviation_check_schedule"`
 	// Ratios 是基础资产到目标权重的映射, 例如 {"BTC": 40, "ETH": 60}。
 	Ratios map[string]float64 `json:"ratios"`
 }
@@ -72,12 +71,8 @@ func Load(path string) (*Config, error) {
 	if cfg.DeviationThreshold < 0 || cfg.DeviationThreshold >= 100 {
 		return nil, fmt.Errorf("deviation_threshold 必须在 [0, 100) 之间, 当前为 %v", cfg.DeviationThreshold)
 	}
-	if cfg.DeviationCheckInterval == "" {
-		cfg.DeviationCheckInterval = DefaultDeviationCheckInterval
-	}
-	interval, err := time.ParseDuration(cfg.DeviationCheckInterval)
-	if err != nil || interval <= 0 {
-		return nil, fmt.Errorf("deviation_check_interval 必须是正的时间间隔 (如 1m), 当前为 %q", cfg.DeviationCheckInterval)
+	if cfg.DeviationCheckSchedule == "" {
+		cfg.DeviationCheckSchedule = DefaultDeviationCheckSchedule
 	}
 
 	ratios := make(map[string]float64, len(cfg.Ratios))

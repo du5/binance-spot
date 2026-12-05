@@ -25,7 +25,7 @@ func New(st *store.Store) *Server {
 	return &Server{store: st}
 }
 
-// SetAllocation 更新每分钟持仓检查生成的资产配置快照。
+// SetAllocation 更新定时持仓检查生成的资产配置快照。
 func (s *Server) SetAllocation(allocation *spot.Allocation) {
 	s.mu.Lock()
 	s.allocation = allocation

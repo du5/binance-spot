@@ -22,13 +22,13 @@ type AllocationRow struct {
 	GapValue      float64 `json:"gap_value"` // 当前价值 - 目标价值
 }
 
-// Allocation 是每分钟持仓检查生成的实时资产配置快照。
+// Allocation 是定时持仓检查生成的资产配置快照。
 type Allocation struct {
 	UpdatedAt     time.Time       `json:"updated_at"`
 	TotalValue    float64         `json:"total_value"`
 	MaxDeviation  float64         `json:"max_deviation"`
 	Threshold     float64         `json:"threshold"`
-	CheckInterval string          `json:"check_interval,omitempty"`
+	CheckSchedule string          `json:"check_schedule,omitempty"`
 	Rows          []AllocationRow `json:"rows"`
 }
 
