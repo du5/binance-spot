@@ -135,6 +135,34 @@
   .num { text-align: right; font-variant-numeric: tabular-nums; }
   .pos { color: var(--green); }
   .neg { color: var(--red); }
+  .over td { background: color-mix(in srgb, var(--red) 6%, transparent); }
+  .bar {
+    position: relative;
+    height: 5px;
+    margin-top: 5px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar > span {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: var(--accent);
+    border-radius: 999px;
+  }
+  .bar > i {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 2px;
+    background: var(--red);
+  }
+  .tag-buy { color: var(--green); font-weight: 600; }
+  .tag-sell { color: var(--red); font-weight: 600; }
+  .tag-hold { color: var(--muted); }
+  .waiting { padding: 24px; text-align: center; color: var(--muted); }
   .asset { font-weight: 600; }
   .error {
     margin: 12px 0 0;
@@ -179,6 +207,7 @@
 <main class="wrap">
   <section class="summary" id="summary"></section>
   <div class="status" id="status" role="status"></div>
+  <section id="allocation"></section>
   <section id="runs"></section>
   <div class="empty" id="empty" hidden>
     <p>还没有再平衡记录。</p>
@@ -356,6 +385,84 @@
     document.getElementById("runs").innerHTML = runs.map(renderRun).join("");
   }
 
+  function renderAllocation(data) {
+    var container = document.getElementById("allocation");
+    var rows = Array.isArray(data.rows) ? data.rows : [];
+    if (!rows.length) {
+      container.innerHTML = '<div class="run"><div class="waiting">暂无可展示的持仓数据。</div></div>';
+      return;
+    }
+
+    var threshold = Number(data.threshold);
+    var maxDeviation = Number(data.max_deviation);
+    var over = threshold > 0 && maxDeviation > threshold;
+    var badge = threshold > 0
+      ? (over ? '<span class="badge bad">偏离超阈值</span>' : '<span class="badge ok">配置正常</span>')
+      : '<span class="badge idle">仅监控</span>';
+
+    var tableRows = rows.map(function (row) {
+      var deviation = Number(row.deviation);
+      var gap = Number(row.gap_value);
+      var isOver = threshold > 0 && Math.abs(deviation) > threshold;
+      var action = gap > 0 ? '<span class="tag-sell">卖出</span>'
+        : gap < 0 ? '<span class="tag-buy">买入</span>'
+        : '<span class="tag-hold">持有</span>';
+      var actionAmount = gap === 0 ? "-" : num(Math.abs(gap)) + " USDT";
+      var currentWidth = Math.max(0, Math.min(100, Number(row.current_weight)));
+      var targetLeft = Math.max(0, Math.min(100, Number(row.target_weight)));
+
+      return '<tr class="' + (isOver ? "over" : "") + '">' +
+        '<td><span class="asset">' + esc(row.asset) + '</span> <span class="muted">' + esc(row.symbol) + "</span></td>" +
+        '<td class="num">' + pct(row.target_weight) + "</td>" +
+        '<td class="num">' + pct(row.current_weight) +
+          '<div class="bar"><span style="width:' + currentWidth + '%"></span><i style="left:' + targetLeft + '%"></i></div></td>' +
+        '<td class="num ' + (isOver ? "neg" : "") + '">' + (deviation >= 0 ? "+" : "") + num(deviation) + " pp</td>" +
+        '<td class="num">' + price(row.price) + "</td>" +
+        '<td class="num">' + qty(row.free) + "</td>" +
+        '<td class="num">' + num(row.current_value) + "</td>" +
+        '<td class="num">' + num(row.target_value) + "</td>" +
+        "<td>" + action + "</td>" +
+        '<td class="num">' + actionAmount + "</td>" +
+        "</tr>";
+    }).join("");
+
+    container.innerHTML = '<article class="run">' +
+      '<header class="run-head">' +
+        '<div class="run-title">' +
+          '<span class="run-id">实时资产配置</span>' +
+          '<time>更新于 ' + fmtTime(data.updated_at) + "</time>" +
+        "</div>" +
+        badge +
+      "</header>" +
+      '<div class="metrics">' +
+        "<div><span>组合总值</span><strong>" + num(data.total_value) + " USDT</strong></div>" +
+        "<div><span>最大偏离</span><strong>" + num(maxDeviation) + " pp</strong></div>" +
+        "<div><span>触发阈值</span><strong>" + (threshold > 0 ? num(threshold) + " pp" : "已关闭") + "</strong></div>" +
+        "<div><span>检查间隔</span><strong>" + esc(data.check_interval || "-") + "</strong></div>" +
+      "</div>" +
+      '<div class="table-wrap"><table><thead><tr>' +
+        "<th>资产</th><th class='num'>目标权重</th><th class='num'>当前权重</th><th class='num'>偏离</th>" +
+        "<th class='num'>价格</th><th class='num'>可用</th><th class='num'>当前价值</th><th class='num'>目标价值</th>" +
+        "<th>操作</th><th class='num'>金额</th>" +
+      "</tr></thead><tbody>" + tableRows + "</tbody></table></div>" +
+      "</article>";
+  }
+
+  async function loadAllocation() {
+    var container = document.getElementById("allocation");
+    try {
+      var response = await fetch("/api/allocation", { cache: "no-store" });
+      if (response.status === 503) {
+        container.innerHTML = '<div class="empty"><p>等待首次持仓检查完成…</p></div>';
+        return;
+      }
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      renderAllocation(await response.json());
+    } catch (error) {
+      container.innerHTML = '<div class="empty"><p>资产配置加载失败：' + esc(error.message) + "</p></div>";
+    }
+  }
+
   var loading = false;
 
   async function load() {
@@ -379,19 +486,24 @@
     }
   }
 
+  function refreshAll() {
+    loadAllocation();
+    load();
+  }
+
   var timer = null;
   function setupAutoRefresh() {
     if (timer) clearInterval(timer);
     timer = null;
     if (document.getElementById("auto").checked) {
-      timer = setInterval(load, 30000);
+      timer = setInterval(refreshAll, 30000);
     }
   }
 
-  document.getElementById("refresh").addEventListener("click", load);
+  document.getElementById("refresh").addEventListener("click", refreshAll);
   document.getElementById("auto").addEventListener("change", setupAutoRefresh);
   setupAutoRefresh();
-  load();
+  refreshAll();
 })();
 </script>
 </body>

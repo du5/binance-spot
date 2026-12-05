@@ -59,13 +59,12 @@ func main() {
 		return
 	}
 
-	if cfg.DeviationThreshold > 0 {
-		go monitorDeviation(ctx, client, cfg, opts)
-	}
+	webApp := web.New(recordStore)
+	go monitorAllocation(ctx, client, cfg, opts, webApp)
 
 	webServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           web.New(recordStore).Handler(),
+		Handler:           webApp.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -108,25 +107,31 @@ func main() {
 	}
 }
 
-// monitorDeviation 定期检查配置资产相对目标权重的最大偏离, 超过阈值时触发一次全组合再平衡。
-func monitorDeviation(ctx context.Context, client *spot.Spot, cfg *config.Config, opts spot.RebalanceOptions) {
+// monitorAllocation 定期生成资产配置快照并推送到 Web 看板; 最大偏离超过阈值时触发一次全组合再平衡。
+func monitorAllocation(ctx context.Context, client *spot.Spot, cfg *config.Config, opts spot.RebalanceOptions, publisher *web.Server) {
 	interval, err := time.ParseDuration(cfg.DeviationCheckInterval)
 	if err != nil {
-		log.Printf("偏离检查间隔无效, 阈值再平衡未启动: %v", err)
+		log.Printf("持仓检查间隔无效, 资产配置监控未启动: %v", err)
 		return
 	}
-	log.Printf("阈值再平衡已启用: 最大偏离 > %.2f%% 时触发全组合再平衡, 检查间隔 %s", cfg.DeviationThreshold, interval)
+	log.Printf("资产配置监控已启动: 检查间隔 %s, 偏离阈值 %.2f%%", interval, cfg.DeviationThreshold)
 
 	armed := true
 	check := func() {
-		maxDeviation, err := client.MaxDeviation(ctx, cfg.Ratios)
+		allocation, err := client.ComputeAllocation(ctx, cfg.Ratios, cfg.DeviationThreshold)
 		if err != nil {
-			log.Printf("检查资产偏离失败: %v", err)
+			log.Printf("检查资产配置失败: %v", err)
 			return
 		}
-		if maxDeviation <= cfg.DeviationThreshold {
+		allocation.CheckInterval = cfg.DeviationCheckInterval
+		publisher.SetAllocation(allocation)
+
+		if cfg.DeviationThreshold <= 0 {
+			return
+		}
+		if allocation.MaxDeviation <= cfg.DeviationThreshold {
 			if !armed {
-				log.Printf("资产最大偏离回落至 %.2f%% (阈值 %.2f%%), 阈值再平衡重新启用", maxDeviation, cfg.DeviationThreshold)
+				log.Printf("资产最大偏离回落至 %.2f%% (阈值 %.2f%%), 阈值再平衡重新启用", allocation.MaxDeviation, cfg.DeviationThreshold)
 			}
 			armed = true
 			return
@@ -134,7 +139,7 @@ func monitorDeviation(ctx context.Context, client *spot.Spot, cfg *config.Config
 		if !armed {
 			return
 		}
-		log.Printf("资产最大偏离 %.2f%% 超过阈值 %.2f%%, 触发全组合再平衡", maxDeviation, cfg.DeviationThreshold)
+		log.Printf("资产最大偏离 %.2f%% 超过阈值 %.2f%%, 触发全组合再平衡", allocation.MaxDeviation, cfg.DeviationThreshold)
 		if err := client.Rebalance(ctx, cfg.Ratios, opts); err != nil {
 			log.Printf("阈值再平衡失败, 下个检查周期重试: %v", err)
 			return
