@@ -40,7 +40,7 @@ go run ./cmd/sweep                      # 实际发送零 gas 交易
 
 ## 架构
 
-- [main.go](main.go) — 读取配置、创建客户端，按 `-once` 选择立即执行一次或注册 cron。cron 固定 UTC 时区；默认 `0 0 2 * *` 即每月 2 号 00:00，`SkipIfStillRunning` 防止上一轮未结束时重入。非 `-once` 模式下启动 `startAllocationMonitor`：按 `deviation_check_schedule`（cron，UTC，默认 `0 0 * * *` 即每天 00:00）查询一次快照并推送到 Web 看板；`deviation_threshold > 0` 且最大偏离超过阈值时调用 `Rebalance`。启动时会额外做一次**只读**检查用于填充看板，不触发再平衡。触发后保持"已触发"状态，直到某次检查回落到阈值以内才重新启用，避免持续偏离时重复下单。
+- [main.go](main.go) — 读取配置、创建客户端，按 `-once` 选择立即执行一次或注册 cron。cron 固定 UTC 时区；默认 `0 0 2 * *` 即每月 2 号 00:00，`SkipIfStillRunning` 防止上一轮未结束时重入。非 `-once` 模式下启动 `startAllocationMonitor`：按 `deviation_check_schedule`（cron，UTC，默认 `0 0 * * *` 即每天 00:00）查询一次快照并推送到 Web 看板；`deviation_threshold > 0` 且最大偏离超过阈值时调用 `Rebalance`。启动时会额外做一次**只读**检查用于填充看板，不触发再平衡。触发后保持"已触发"状态，直到某次检查回落到阈值以内才重新启用，避免持续偏离时重复下单。月度 cron 与每日检查共享 `tradeCoordinator`：互斥串行执行，且任意一方在最近 10 分钟内完成过再平衡时另一方会跳过，因此 2 号 00:00 两者同时触发时最多执行一次全组合再平衡。每日检查还会用 `monthlyDue` 判断当前分钟是否命中月度 `schedule`，命中时直接执行月度再平衡逻辑并跳过阈值判断，从而保证无论两个 goroutine 谁先运行，实际执行的都是月度 `schedule` 的再平衡。每次再平衡结束后都会重新生成并推送配置快照。
 - [config/](config/) — 运行时读取 JSON（非 embed）。校验 `max_slippage ∈ (0,1)`、`ratios` 非空且每个权重 > 0；资产名统一转大写；`ratios` 填基础资产（如 `BTC`），可包含 `USDT`（作为现金资产按 1:1 计价）；不接受形如 `BTCUSDT` 的交易对。`schedule` 是 cron 表达式；`db_path` 默认 `rebalance.db`；`listen_addr` 默认 `:8080`。`deviation_threshold` 是触发全组合再平衡的最大权重偏离（百分点，0 表示关闭）；`deviation_check_schedule` 是检查 cron（UTC，默认 `0 0 * * *`）。
 - [spot/rebalance.go](spot/rebalance.go) — 再平衡主流程：
   1. 拉取 exchangeInfo、买一/卖一价、账户余额；
