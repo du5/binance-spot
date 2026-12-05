@@ -16,9 +16,7 @@ const (
 	DefaultDBPath = "rebalance.db"
 	// DefaultListenAddr 是看板 HTTP 服务监听地址。
 	DefaultListenAddr = ":8080"
-	// DefaultDeviationCheckSchedule 是偏移检查的默认 cron 表达式 (UTC 每天 00:00)。
-	DefaultDeviationCheckSchedule = "0 0 * * *"
-	quoteAsset                    = "USDT"
+	quoteAsset        = "USDT"
 )
 
 // Config 为再平衡配置。
@@ -33,10 +31,6 @@ type Config struct {
 	DBPath string `json:"db_path"`
 	// ListenAddr 是 Web 看板的监听地址, 例如 ":8080" 或 "127.0.0.1:8080"。
 	ListenAddr string `json:"listen_addr"`
-	// DeviationThreshold 是触发全组合再平衡的最大允许偏离（百分点），0 表示关闭该策略。
-	DeviationThreshold float64 `json:"deviation_threshold"`
-	// DeviationCheckSchedule 是偏移检查的 cron 表达式（UTC），默认每天 00:00。
-	DeviationCheckSchedule string `json:"deviation_check_schedule"`
 	// Ratios 是基础资产到目标权重的映射, 例如 {"BTC": 40, "ETH": 60}。
 	Ratios map[string]float64 `json:"ratios"`
 }
@@ -67,12 +61,6 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = DefaultListenAddr
-	}
-	if cfg.DeviationThreshold < 0 || cfg.DeviationThreshold >= 100 {
-		return nil, fmt.Errorf("deviation_threshold 必须在 [0, 100) 之间, 当前为 %v", cfg.DeviationThreshold)
-	}
-	if cfg.DeviationCheckSchedule == "" {
-		cfg.DeviationCheckSchedule = DefaultDeviationCheckSchedule
 	}
 
 	ratios := make(map[string]float64, len(cfg.Ratios))

@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"binance-spot/spot"
 	"binance-spot/store"
 )
 
@@ -69,43 +68,6 @@ func TestRebalancesAPI(t *testing.T) {
 	}
 	if runs[0].Status != "completed" || len(runs[0].Positions) != 1 || len(runs[0].Orders) != 1 {
 		t.Fatalf("run = %#v, want completed with 1 position and 1 order", runs[0])
-	}
-}
-
-func TestAllocationAPI(t *testing.T) {
-	server, _ := newTestServer(t)
-
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/api/allocation", nil)
-	server.Handler().ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status before first check = %d, want 503", recorder.Code)
-	}
-
-	server.SetAllocation(&spot.Allocation{
-		UpdatedAt:     time.Now().UTC(),
-		TotalValue:    100,
-		MaxDeviation:  3.5,
-		Threshold:     5,
-		CheckSchedule: "0 0 * * *",
-		Rows: []spot.AllocationRow{
-			{Asset: "BTC", Symbol: "BTCUSDT", TargetWeight: 50, CurrentWeight: 53.5, Deviation: 3.5, Price: 100, Free: 0.5, CurrentValue: 50, TargetValue: 50, GapValue: 0},
-		},
-	})
-
-	recorder = httptest.NewRecorder()
-	request = httptest.NewRequest(http.MethodGet, "/api/allocation", nil)
-	server.Handler().ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", recorder.Code)
-	}
-
-	var allocation spot.Allocation
-	if err := json.Unmarshal(recorder.Body.Bytes(), &allocation); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if allocation.MaxDeviation != 3.5 || allocation.CheckSchedule != "0 0 * * *" || len(allocation.Rows) != 1 {
-		t.Fatalf("allocation = %#v", allocation)
 	}
 }
 

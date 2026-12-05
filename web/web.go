@@ -5,55 +5,27 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"sync"
 
-	"binance-spot/spot"
 	"binance-spot/store"
 )
 
 //go:embed index.html
 var indexHTML []byte
 
-// Server 提供再平衡记录、实时资产配置 API 和单页看板。
+// Server 提供再平衡记录的只读 API 和单页看板。
 type Server struct {
-	store      *store.Store
-	mu         sync.RWMutex
-	allocation *spot.Allocation
+	store *store.Store
 }
 
 func New(st *store.Store) *Server {
 	return &Server{store: st}
 }
 
-// SetAllocation 更新定时持仓检查生成的资产配置快照。
-func (s *Server) SetAllocation(allocation *spot.Allocation) {
-	s.mu.Lock()
-	s.allocation = allocation
-	s.mu.Unlock()
-}
-
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/rebalances", s.handleRebalances)
-	mux.HandleFunc("/api/allocation", s.handleAllocation)
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
-}
-
-func (s *Server) handleAllocation(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	s.mu.RLock()
-	allocation := s.allocation
-	s.mu.RUnlock()
-	if allocation == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "尚未完成首次持仓检查"})
-		return
-	}
-	writeJSON(w, http.StatusOK, allocation)
 }
 
 func (s *Server) handleRebalances(w http.ResponseWriter, r *http.Request) {
