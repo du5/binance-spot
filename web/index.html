@@ -136,6 +136,55 @@
   .pos { color: var(--green); }
   .neg { color: var(--red); }
   .asset { font-weight: 600; }
+  .bars {
+    position: relative;
+    height: 5px;
+    margin-top: 5px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bars > span {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: var(--accent);
+    border-radius: 999px;
+  }
+  .bars > i {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 2px;
+    background: var(--muted);
+  }
+  .dev-cell { min-width: 150px; }
+  .dev-line { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+  .dev-track {
+    position: relative;
+    flex: 1;
+    min-width: 70px;
+    height: 8px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .dev-track > i {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--border);
+  }
+  .dev-fill { position: absolute; top: 0; bottom: 0; border-radius: 999px; }
+  .dev-fill.over { background: var(--red); }
+  .dev-fill.under { background: var(--green); }
+  .tag-buy { color: var(--green); font-weight: 600; }
+  .tag-sell { color: var(--red); font-weight: 600; }
+  .tag-hold { color: var(--muted); }
+  .legend { color: var(--muted); font-size: 12px; margin: 12px 0 0; }
   .error {
     margin: 12px 0 0;
     padding: 10px 12px;
@@ -177,6 +226,18 @@
 </header>
 
 <main class="wrap">
+  <section class="run" id="live-card">
+    <header class="run-head">
+      <div class="run-title">
+        <span class="run-id">实时资产配置</span>
+        <time id="live-time">等待数据…</time>
+      </div>
+      <span class="badge idle" id="live-badge">连接中</span>
+    </header>
+    <div id="live-metrics"></div>
+    <div id="live-table"><p class="muted">连接实时行情中…</p></div>
+    <p class="legend">偏离条：<span class="tag-sell">向右 = 超配（卖出）</span>，<span class="tag-buy">向左 = 低配（买入）</span>；竖线为目标权重。</p>
+  </section>
   <section class="summary" id="summary"></section>
   <div class="status" id="status" role="status"></div>
   <section id="runs"></section>
@@ -356,6 +417,132 @@
     document.getElementById("runs").innerHTML = runs.map(renderRun).join("");
   }
 
+  function renderLive(snapshot) {
+    var rows = Array.isArray(snapshot.rows) ? snapshot.rows : [];
+    var timeEl = document.getElementById("live-time");
+    timeEl.textContent = snapshot.updated_at ? "更新于 " + fmtTime(snapshot.updated_at) : "等待数据…";
+
+    var metricsEl = document.getElementById("live-metrics");
+    var tableEl = document.getElementById("live-table");
+    if (!rows.length) {
+      metricsEl.innerHTML = "";
+      tableEl.innerHTML = '<p class="muted">等待持仓与实时行情数据…</p>';
+      return;
+    }
+
+    metricsEl.innerHTML = '<div class="metrics">' +
+      "<div><span>组合总值</span><strong>" + num(snapshot.total_value) + " USDT</strong></div>" +
+      "<div><span>最大偏离</span><strong>" + num(snapshot.max_deviation) + " pp</strong></div>" +
+      "<div><span>价格更新</span><strong>" + fmtTime(snapshot.prices_updated_at) + "</strong></div>" +
+      "<div><span>持仓更新</span><strong>" + fmtTime(snapshot.balances_updated_at) + "</strong></div>" +
+      "</div>";
+
+    var maxAbs = 1;
+    rows.forEach(function (row) {
+      var value = Math.abs(Number(row.deviation) || 0);
+      if (value > maxAbs) maxAbs = value;
+    });
+
+    var body = rows.map(function (row) {
+      var deviation = Number(row.deviation) || 0;
+      var gap = Number(row.gap_value) || 0;
+      var currentWidth = Math.max(0, Math.min(100, Number(row.current_weight) || 0));
+      var targetLeft = Math.max(0, Math.min(100, Number(row.target_weight) || 0));
+      var half = Math.min(50, Math.abs(deviation) / maxAbs * 50);
+      var fillStyle = deviation >= 0
+        ? "left:50%;width:" + half + "%"
+        : "left:" + (50 - half) + "%;width:" + half + "%";
+      var fillClass = deviation >= 0 ? "over" : "under";
+      var devClass = deviation >= 0 ? "neg" : "pos";
+      var action = gap > 0 ? '<span class="tag-sell">卖出</span>'
+        : gap < 0 ? '<span class="tag-buy">买入</span>'
+        : '<span class="tag-hold">持有</span>';
+      var amount = gap === 0 ? "-" : num(Math.abs(gap)) + " USDT";
+      var priceText = Number(row.price) > 0 ? price(row.price) : "-";
+      var symbolSuffix = row.symbol && row.symbol !== row.asset
+        ? ' <span class="muted">' + esc(row.symbol) + "</span>"
+        : "";
+
+      return "<tr>" +
+        '<td><span class="asset">' + esc(row.asset) + "</span>" + symbolSuffix + "</td>" +
+        '<td class="num">' + pct(row.target_weight) + "</td>" +
+        '<td class="num">' + pct(row.current_weight) +
+          '<div class="bars"><span style="width:' + currentWidth + '%"></span><i style="left:' + targetLeft + '%"></i></div></td>' +
+        '<td class="dev-cell"><div class="dev-line"><span class="' + devClass + '">' +
+          (deviation >= 0 ? "+" : "") + num(deviation) + " pp</span>" +
+          '<div class="dev-track"><i></i><span class="dev-fill ' + fillClass + '" style="' + fillStyle + '"></span></div></div></td>' +
+        '<td class="num">' + priceText + "</td>" +
+        '<td class="num">' + qty(row.free) + "</td>" +
+        '<td class="num">' + num(row.current_value) + "</td>" +
+        '<td class="num">' + num(row.target_value) + "</td>" +
+        "<td>" + action + "</td>" +
+        '<td class="num">' + amount + "</td>" +
+        "</tr>";
+    }).join("");
+
+    tableEl.innerHTML = '<div class="table-wrap"><table><thead><tr>' +
+      "<th>资产</th><th class='num'>目标权重</th><th class='num'>当前权重</th><th class='num'>偏离</th>" +
+      "<th class='num'>价格</th><th class='num'>可用</th><th class='num'>当前价值</th><th class='num'>目标价值</th>" +
+      "<th>操作</th><th class='num'>金额</th>" +
+      "</tr></thead><tbody>" + body + "</tbody></table></div>";
+  }
+
+  function setLiveBadge(text, cls) {
+    var badge = document.getElementById("live-badge");
+    badge.className = "badge " + cls;
+    badge.textContent = text;
+  }
+
+  var liveSocket = null;
+  var liveRetryTimer = null;
+
+  function scheduleLiveReconnect() {
+    if (liveRetryTimer) return;
+    liveRetryTimer = setTimeout(function () {
+      liveRetryTimer = null;
+      connectLive();
+    }, 2000);
+  }
+
+  function connectLive() {
+    if (liveSocket && (liveSocket.readyState === WebSocket.CONNECTING || liveSocket.readyState === WebSocket.OPEN)) return;
+
+    var protocol = location.protocol === "https:" ? "wss://" : "ws://";
+    setLiveBadge("连接中", "idle");
+
+    try {
+      liveSocket = new WebSocket(protocol + location.host + "/ws");
+    } catch (error) {
+      setLiveBadge("连接失败", "bad");
+      scheduleLiveReconnect();
+      return;
+    }
+
+    liveSocket.onopen = function () {
+      setLiveBadge("实时", "ok");
+    };
+    liveSocket.onmessage = function (event) {
+      try {
+        var message = JSON.parse(event.data);
+        if (message && message.type === "allocation" && message.data) {
+          renderLive(message.data);
+        }
+      } catch (error) {
+        // ignore malformed message
+      }
+    };
+    liveSocket.onclose = function () {
+      liveSocket = null;
+      setLiveBadge("已断开 · 重连中", "bad");
+      scheduleLiveReconnect();
+    };
+    liveSocket.onerror = function () {
+      if (liveSocket) {
+        try { liveSocket.close(); } catch (error) {}
+      }
+    };
+  }
+
   var loading = false;
 
   async function load() {
@@ -392,6 +579,7 @@
   document.getElementById("auto").addEventListener("change", setupAutoRefresh);
   setupAutoRefresh();
   load();
+  connectLive();
 })();
 </script>
 </body>

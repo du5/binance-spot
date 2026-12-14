@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"binance-spot/config"
+	"binance-spot/live"
 	"binance-spot/spot"
 	"binance-spot/store"
 	"binance-spot/web"
@@ -59,9 +60,16 @@ func main() {
 		return
 	}
 
+	liveService := live.New(client, cfg.Ratios)
+	liveService.Start(ctx)
+
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/", web.New(recordStore).Handler())
+	rootMux.HandleFunc("/ws", liveService.ServeWS)
+
 	webServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           web.New(recordStore).Handler(),
+		Handler:           rootMux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

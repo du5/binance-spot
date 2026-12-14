@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目说明
 
-币安现货组合再平衡机器人。按配置文件中的目标权重，默认在每月 2 号 00:00 UTC 执行一次再平衡：先卖出超配资产，再用卖出所得买入低配资产。USDT 可作为现金资产参与比例。所有交易走 `<基础资产>USDT` 交易对，使用 **LIMIT + IOC** 限价单（限价设在滑点边界），下单前查询订单薄深度。使用真实资金，没有 dry-run。
+币安现货组合再平衡机器人。按配置文件中的目标权重，默认在每月 2 号 00:00 UTC 执行一次再平衡：先卖出超配资产，再用卖出所得买入低配资产。USDT 可作为现金资产参与比例。所有交易走 `<基础资产>USDT` 交易对，使用 **LIMIT + IOC** 限价单（限价设在滑点边界），下单前查询订单薄深度。Web 看板通过后端 WebSocket 实时展示持仓占比与偏离。使用真实资金，没有 dry-run。
 
 ## 常用命令
 
@@ -40,7 +40,7 @@ go run ./cmd/sweep                      # 实际发送零 gas 交易
 
 ## 架构
 
-- [main.go](main.go) — 读取配置、创建客户端，按 `-once` 选择立即执行一次或注册 cron。cron 固定 UTC 时区；默认 `0 0 2 * *` 即每月 2 号 00:00。`SkipIfStillRunning` 防止上一轮未结束时重入。
+- [main.go](main.go) — 读取配置、创建客户端，按 `-once` 选择立即执行一次或注册 cron。cron 固定 UTC 时区；默认 `0 0 2 * *` 即每月 2 号 00:00。`SkipIfStillRunning` 防止上一轮未结束时重入。非 `-once` 模式下同时启动 `live.Service`，并把 `/ws` 挂到 Web 服务的路由上。
 - [config/](config/) — 运行时读取 JSON（非 embed）。校验 `max_slippage ∈ (0,1)`、`ratios` 非空且每个权重 > 0；资产名统一转大写；`ratios` 填基础资产（如 `BTC`），可包含 `USDT`（作为现金资产按 1:1 计价）；不接受形如 `BTCUSDT` 的交易对。`schedule` 是 cron 表达式；`db_path` 默认 `rebalance.db`；`listen_addr` 默认 `:8080`。
 - [spot/rebalance.go](spot/rebalance.go) — 再平衡主流程：
   1. 拉取 exchangeInfo、买一/卖一价、账户余额；
@@ -55,7 +55,8 @@ go run ./cmd/sweep                      # 实际发送零 gas 交易
 - [spot/client.go](spot/client.go) — 密钥读取与签名类型识别（HMAC/RSA/Ed25519，初始化时设置 `Client.KeyType`）、连通性校验、服务器时间同步；`tradeMu` 保证交易串行；`SetRecorder` 注入持久化记录器。
 - [spot/market.go](spot/market.go) — 再平衡期间的 WSS 部分深度缓存（20 档、100ms），供估值与滑点检查使用。
 - [store/](store/) — SQLite 持久化（`modernc.org/sqlite`，纯 Go，无需 CGO）。每次再平衡写入 `rebalances`（汇总）、`rebalance_positions`（持仓快照）、`orders`（实际提交的订单）三张表；通过 `store.Recorder` 接口由 spot 包调用。数据库路径由 `db_path` 配置，已加入 `.gitignore`。
-- [web/](web/) — 内嵌单页看板 `index.html`（`go:embed`）。`GET /api/rebalances` 返回全部再平衡数据（含持仓与订单），`GET /` 返回看板页面。看板服务与交易共用同一进程，默认监听 `:8080`；绑定所有网卡，公网部署时应改为 `127.0.0.1:8080` 或在前置反向代理上做鉴权。
+- [live/](live/) — 看板实时数据服务。按前端连接懒启动**一份共享**的币安 `<symbol>@bookTicker` 组合流订阅（多个页面连接复用同一订阅，不会重复订阅），每 30 秒通过 REST 刷新账户余额，每 500ms 根据最新价格和余额计算资产配置/偏离快照并通过 `/ws` 广播给所有前端。最后一个前端断开后延迟 10 秒关闭币安订阅（避免刷新页面频繁重连）；无常驻订阅。
+- [web/](web/) — 内嵌单页看板 `index.html`（`go:embed`）。`GET /api/rebalances` 返回全部再平衡数据（含持仓与订单），`GET /` 返回看板页面；页面通过 `/ws`（main 注册、live 包处理）接收实时资产配置/偏离快照，用权重条和双向偏离条展示。看板服务与交易共用同一进程，默认监听 `:8080`；绑定所有网卡，公网部署时应改为 `127.0.0.1:8080` 或在前置反向代理上做鉴权。
 - [cmd/liquidate/](cmd/liquidate/) — 独立清仓命令，调用 `spot.LiquidateAll`：卖出所有可用余额且有 `TRADING` 状态 `<资产>USDT` 交易对的资产。沿用 LIMIT + IOC、滑点边界、1 秒续单逻辑；冻结余额、无 USDT 交易对、低于交易所最小值的资产会被跳过。`-dry-run` 只预览不下单。清仓目前只写日志，不写入再平衡数据库；不要与主程序同时运行。
 - [cmd/sweep/](cmd/sweep/) — BSC EIP-7702 零 gas sweep 监听器（独立常驻进程）。订阅 `newHeads`，按 `SWEEP_ADDRESSES` 中的地址读取 BNB/token 余额，达到门槛时通过 `SWEEP_PRIVATE_KEY`（relayer）调用委托合约的 `sweepBNB` / `sweepToken(s)`，把资金转到 `SWEEP_COLLECTOR`。全部配置来自环境变量（`SWEEP_ADDRESSES` / `SWEEP_TOKENS` / `SWEEP_PRIVATE_KEY` / `SWEEP_RPC` / `SWEEP_COLLECTOR` / `SWEEP_DRY_RUN`），并由 `godotenv/autoload` 自动加载 `.env`。主程序不会自动启动它，需要单独后台运行（`nohup` 或 systemd）。
 - [tools/](tools/) — 按步进/精度向下取整与安全格式化下单参数。
