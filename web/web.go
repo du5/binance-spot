@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"log"
@@ -12,12 +13,17 @@ import (
 //go:embed index.html
 var indexHTML []byte
 
-// Server 提供再平衡记录的只读 API 和单页看板。
-type Server struct {
-	store *store.Store
+// RebalanceReader 是看板需要的只读查询接口; 不暴露任何写入方法。
+type RebalanceReader interface {
+	ListRebalances(ctx context.Context) ([]store.Rebalance, error)
 }
 
-func New(st *store.Store) *Server {
+// Server 提供再平衡记录的只读 API 和单页看板。
+type Server struct {
+	store RebalanceReader
+}
+
+func New(st RebalanceReader) *Server {
 	return &Server{store: st}
 }
 
@@ -44,6 +50,11 @@ func (s *Server) handleRebalances(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return

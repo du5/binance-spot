@@ -80,10 +80,15 @@ func (c *client) close() {
 	})
 }
 
+// BalanceReader 是看板需要的最小只读余额接口; 只暴露余额查询, 不提供任何交易能力。
+type BalanceReader interface {
+	Balances(ctx context.Context) (map[string]spot.AssetBalance, error)
+}
+
 // Service 负责一份共享的币安 bookTicker 订阅、持仓快照计算, 以及向前端 WebSocket 广播。
 // 无论多少个页面连接, 后端只维护一份币安订阅; 无常驻连接时自动停止订阅。
 type Service struct {
-	client *spot.Spot
+	client BalanceReader
 	ratios map[string]float64
 
 	baseCtx context.Context
@@ -103,7 +108,7 @@ type Service struct {
 	upgrader websocket.Upgrader
 }
 
-func New(spotClient *spot.Spot, ratios map[string]float64) *Service {
+func New(spotClient BalanceReader, ratios map[string]float64) *Service {
 	copied := make(map[string]float64, len(ratios))
 	for asset, ratio := range ratios {
 		copied[strings.ToUpper(strings.TrimSpace(asset))] = ratio

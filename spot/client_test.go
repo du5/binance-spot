@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/adshao/go-binance/v2"
 	"github.com/adshao/go-binance/v2/common"
 )
 
@@ -170,6 +171,85 @@ func TestEd25519RequestSignature(t *testing.T) {
 
 	if _, err := client.NewGetAccountService().Do(context.Background()); err != nil {
 		t.Fatalf("signed request: %v", err)
+	}
+}
+
+func TestNewReadOnlySpotClient(t *testing.T) {
+	privatePEM := testEd25519PrivateKeyPEM(t)
+	path := filepath.Join(t.TempDir(), "readonly.pem")
+	if err := os.WriteFile(path, []byte(privatePEM), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	t.Setenv("READONLY_API_KEY", "readonly-api-key")
+	t.Setenv("READONLY_SECRET_KEY_FILE", path)
+	t.Setenv("READONLY_SECRET_KEY", "")
+	t.Setenv("READONLY_KEY_TYPE", "")
+	t.Setenv("API_KEY", "")
+	t.Setenv("SECRET_KEY", "")
+	t.Setenv("SECRET_KEY_FILE", "")
+
+	client, err := NewReadOnlySpotClient()
+	if err != nil {
+		t.Fatalf("NewReadOnlySpotClient: %v", err)
+	}
+	if client.KeyType != common.KeyTypeEd25519 {
+		t.Fatalf("KeyType = %q, want %q", client.KeyType, common.KeyTypeEd25519)
+	}
+}
+
+func TestReadOnlySpotClientBlocksWrites(t *testing.T) {
+	privatePEM := testEd25519PrivateKeyPEM(t)
+	path := filepath.Join(t.TempDir(), "readonly.pem")
+	if err := os.WriteFile(path, []byte(privatePEM), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	t.Setenv("READONLY_API_KEY", "readonly-api-key")
+	t.Setenv("READONLY_SECRET_KEY_FILE", path)
+	t.Setenv("READONLY_SECRET_KEY", "")
+	t.Setenv("READONLY_KEY_TYPE", "ed25519")
+
+	orderRequested := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/account":
+			fmt.Fprint(w, `{"balances":[{"asset":"USDT","free":"10","locked":"0"}]}`)
+		case "/api/v3/order":
+			orderRequested = true
+			fmt.Fprint(w, `{"symbol":"BTCUSDT","orderId":1,"status":"FILLED"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewReadOnlySpotClient()
+	if err != nil {
+		t.Fatalf("NewReadOnlySpotClient: %v", err)
+	}
+	client.BaseURL = server.URL
+
+	balances, err := client.Balances(context.Background())
+	if err != nil {
+		t.Fatalf("Balances: %v", err)
+	}
+	if balances["USDT"].Free != 10 {
+		t.Fatalf("USDT balance = %#v, want free 10", balances["USDT"])
+	}
+
+	_, err = client.NewCreateOrderService().
+		Symbol("BTCUSDT").
+		Side(binance.SideTypeBuy).
+		Type(binance.OrderTypeMarket).
+		Quantity("1").
+		Do(context.Background())
+	if err == nil {
+		t.Fatal("read-only client should reject order request")
+	}
+	if orderRequested {
+		t.Fatal("order request should not reach the server")
 	}
 }
 

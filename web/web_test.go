@@ -99,3 +99,15 @@ func TestAPIMethodNotAllowed(t *testing.T) {
 		t.Fatalf("status = %d, want 405", recorder.Code)
 	}
 }
+
+func TestIndexMethodNotAllowed(t *testing.T) {
+	server, _ := newTestServer(t)
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/", nil)
+	server.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", recorder.Code)
+	}
+}

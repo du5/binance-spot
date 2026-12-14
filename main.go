@@ -60,7 +60,11 @@ func main() {
 		return
 	}
 
-	liveService := live.New(client, cfg.Ratios)
+	readOnlyClient, err := spot.NewReadOnlySpotClient()
+	if err != nil {
+		log.Fatalf("创建看板只读客户端失败: %v", err)
+	}
+	liveService := live.New(readOnlyClient, cfg.Ratios)
 	liveService.Start(ctx)
 
 	rootMux := http.NewServeMux()
@@ -69,7 +73,7 @@ func main() {
 
 	webServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           rootMux,
+		Handler:           readOnlyHTTP(rootMux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -110,6 +114,18 @@ func main() {
 	if err := webServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("关闭 Web 服务失败: %v", err)
 	}
+}
+
+// readOnlyHTTP 在 HTTP 层强制只读: 仅允许 GET/HEAD, 拒绝所有写入类请求。
+func readOnlyHTTP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func displayAddr(addr string) string {
