@@ -85,9 +85,22 @@ func main() {
 	rootMux.Handle("/", web.New(recordStore).Handler())
 	rootMux.HandleFunc("/ws", liveService.ServeWS)
 
+	webHandler := readOnlyHTTP(rootMux)
+	webUser := strings.TrimSpace(os.Getenv("WEB_USERNAME"))
+	webPass := os.Getenv("WEB_PASSWORD")
+	switch {
+	case webUser == "" && webPass == "":
+		log.Printf("Web 看板未启用访问认证, 建议设置 WEB_USERNAME/WEB_PASSWORD, 或把 listen_addr 改为 127.0.0.1")
+	case webUser == "" || webPass == "":
+		log.Fatalf("WEB_USERNAME 和 WEB_PASSWORD 必须同时设置")
+	default:
+		webHandler = web.BasicAuth(webHandler, webUser, webPass)
+		log.Printf("Web 看板已启用 Basic Auth (用户: %s)", webUser)
+	}
+
 	webServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           readOnlyHTTP(rootMux),
+		Handler:           webHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
