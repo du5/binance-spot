@@ -79,6 +79,7 @@ func main() {
 		log.Fatalf("创建看板只读客户端失败: %v", err)
 	}
 	liveService := live.New(readOnlyClient, cfg.Ratios)
+	liveService.SetCandleWriter(recordStore)
 	liveService.Start(ctx)
 
 	rootMux := http.NewServeMux()

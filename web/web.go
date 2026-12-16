@@ -18,18 +18,32 @@ type RebalanceReader interface {
 	ListRebalances(ctx context.Context) ([]store.Rebalance, error)
 }
 
-// Server 提供再平衡记录的只读 API 和单页看板。
-type Server struct {
-	store RebalanceReader
+// CandleReader 是 K 线页需要的只读历史查询接口。
+type CandleReader interface {
+	ListRecentAllocationCandles(ctx context.Context, symbol string, limit int) ([]store.AllocationCandle, error)
 }
 
-func New(st RebalanceReader) *Server {
+// DataReader 是看板与 K 线页的只读数据源。
+type DataReader interface {
+	RebalanceReader
+	CandleReader
+}
+
+// Server 提供再平衡记录、K 线历史等只读 API 和单页看板。
+type Server struct {
+	store DataReader
+}
+
+func New(st DataReader) *Server {
 	return &Server{store: st}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/rebalances", s.handleRebalances)
+	mux.HandleFunc("/api/kline", s.handleKlineAPI)
+	mux.HandleFunc("/kline", s.handleKline)
+	mux.HandleFunc("/kline/", s.handleKline)
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"binance-spot/spot"
+	"binance-spot/store"
 
 	"github.com/adshao/go-binance/v2"
 	"github.com/gorilla/websocket"
@@ -23,11 +24,13 @@ const (
 	balanceRefreshInterval = 30 * time.Second
 	broadcastInterval      = 500 * time.Millisecond
 	priceReconnectDelay    = 3 * time.Second
-	// streamIdleTimeout: 最后一个前端断开后延迟关闭币安订阅, 避免刷新页面造成频繁重连。
-	streamIdleTimeout = 10 * time.Second
-	writeTimeout      = 5 * time.Second
-	clientSendBuffer  = 8
-	quoteAsset        = "USDT"
+	writeTimeout           = 5 * time.Second
+	clientSendBuffer       = 8
+	quoteAsset             = "USDT"
+	// klineRetention 是 1 秒 K 线的保留时长, 超出的在刷新时清理。
+	klineRetention = 24 * time.Hour
+	// klinePruneInterval 是清理历史 K 线的最小间隔。
+	klinePruneInterval = 10 * time.Minute
 )
 
 // Row 是资产配置表的一行。
@@ -85,8 +88,70 @@ type BalanceReader interface {
 	Balances(ctx context.Context) (map[string]spot.AssetBalance, error)
 }
 
+// CandleWriter 是实时组合快照写入 1 秒 K 线的存储接口。
+type CandleWriter interface {
+	UpsertAllocationCandles(ctx context.Context, candles []store.AllocationCandle) error
+	PruneAllocationCandles(ctx context.Context, beforeTs int64) error
+}
+
+type candleAccum struct {
+	bucket                                         int64
+	weightOpen, weightHigh, weightLow, weightClose float64
+	valueOpen, valueHigh, valueLow, valueClose     float64
+	targetWeight                                   float64
+}
+
+func newCandleAccum(bucket int64, weight, value, targetWeight float64) *candleAccum {
+	return &candleAccum{
+		bucket:       bucket,
+		weightOpen:   weight,
+		weightHigh:   weight,
+		weightLow:    weight,
+		weightClose:  weight,
+		valueOpen:    value,
+		valueHigh:    value,
+		valueLow:     value,
+		valueClose:   value,
+		targetWeight: targetWeight,
+	}
+}
+
+func (a *candleAccum) update(weight, value, targetWeight float64) {
+	if weight > a.weightHigh {
+		a.weightHigh = weight
+	}
+	if weight < a.weightLow {
+		a.weightLow = weight
+	}
+	a.weightClose = weight
+	if value > a.valueHigh {
+		a.valueHigh = value
+	}
+	if value < a.valueLow {
+		a.valueLow = value
+	}
+	a.valueClose = value
+	a.targetWeight = targetWeight
+}
+
+func (a *candleAccum) toStore(symbol string) store.AllocationCandle {
+	return store.AllocationCandle{
+		Symbol:       symbol,
+		Ts:           a.bucket,
+		WeightOpen:   a.weightOpen,
+		WeightHigh:   a.weightHigh,
+		WeightLow:    a.weightLow,
+		WeightClose:  a.weightClose,
+		ValueOpen:    a.valueOpen,
+		ValueHigh:    a.valueHigh,
+		ValueLow:     a.valueLow,
+		ValueClose:   a.valueClose,
+		TargetWeight: a.targetWeight,
+	}
+}
+
 // Service 负责一份共享的币安 bookTicker 订阅、持仓快照计算, 以及向前端 WebSocket 广播。
-// 无论多少个页面连接, 后端只维护一份币安订阅; 无常驻连接时自动停止订阅。
+// 无论多少个页面连接, 后端只维护一份币安订阅; 订阅随服务启动常驻, 无人访问时也持续采集资产 K 线。
 type Service struct {
 	client BalanceReader
 	ratios map[string]float64
@@ -103,7 +168,11 @@ type Service struct {
 	clientsMu    sync.Mutex
 	clients      map[*client]struct{}
 	streamCancel context.CancelFunc
-	idleTimer    *time.Timer
+
+	candleMu     sync.Mutex
+	candleWriter CandleWriter
+	candles      map[string]*candleAccum
+	lastPrune    time.Time
 
 	upgrader websocket.Upgrader
 }
@@ -119,6 +188,7 @@ func New(spotClient BalanceReader, ratios map[string]float64) *Service {
 		prices:   make(map[string]priceState),
 		balances: make(map[string]spot.AssetBalance),
 		clients:  make(map[*client]struct{}),
+		candles:  make(map[string]*candleAccum),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 4096,
@@ -126,25 +196,27 @@ func New(spotClient BalanceReader, ratios map[string]float64) *Service {
 	}
 }
 
-// Start 记录应用上下文并在退出时关闭所有前端连接; 真正的币安订阅按前端连接懒启动。
+// SetCandleWriter 设置 1 秒 K 线的持久化实现; 传 nil 表示不记录历史。
+func (s *Service) SetCandleWriter(writer CandleWriter) {
+	s.candleMu.Lock()
+	s.candleWriter = writer
+	s.candleMu.Unlock()
+}
+
+// Start 记录应用上下文, 启动常驻的共享币安订阅, 并在退出时关闭所有前端连接。
 func (s *Service) Start(ctx context.Context) {
 	s.clientsMu.Lock()
 	s.baseCtx = ctx
+	s.ensureStreamLocked()
 	s.clientsMu.Unlock()
 
 	go func() {
 		<-ctx.Done()
-		s.clientsMu.Lock()
-		if s.idleTimer != nil {
-			s.idleTimer.Stop()
-			s.idleTimer = nil
-		}
-		s.clientsMu.Unlock()
 		s.closeAllClients()
 	}()
 }
 
-// ServeWS 升级前端 WebSocket 连接; 第一个连接会启动共享的币安订阅。
+// ServeWS 升级前端 WebSocket 连接; 复用已有的共享币安订阅。
 func (s *Service) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -177,10 +249,6 @@ func (s *Service) Snapshot() *Snapshot {
 }
 
 func (s *Service) ensureStreamLocked() {
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
 	if s.streamCancel != nil {
 		return
 	}
@@ -195,36 +263,15 @@ func (s *Service) ensureStreamLocked() {
 	streamCtx, cancel := context.WithCancel(baseCtx)
 	s.streamCancel = cancel
 
-	log.Printf("看板有用户访问, 启动币安行情订阅")
+	log.Printf("启动币安行情订阅并开始采集资产 K 线")
 	go s.runPriceStream(streamCtx, s.cryptoPriceSymbols())
 	go s.runBalanceLoop(streamCtx)
 	go s.runBroadcastLoop(streamCtx)
 }
 
-func (s *Service) releaseStreamLocked() {
-	if len(s.clients) > 0 || s.streamCancel == nil || s.idleTimer != nil {
-		return
-	}
-	s.idleTimer = time.AfterFunc(streamIdleTimeout, s.stopStreamIfIdle)
-}
-
-func (s *Service) stopStreamIfIdle() {
-	s.clientsMu.Lock()
-	defer s.clientsMu.Unlock()
-
-	s.idleTimer = nil
-	if len(s.clients) > 0 || s.streamCancel == nil {
-		return
-	}
-	s.streamCancel()
-	s.streamCancel = nil
-	log.Printf("看板无用户访问, 已停止币安行情订阅")
-}
-
 func (s *Service) removeClient(c *client) {
 	s.clientsMu.Lock()
 	delete(s.clients, c)
-	s.releaseStreamLocked()
 	s.clientsMu.Unlock()
 	c.close()
 }
@@ -351,12 +398,13 @@ func (s *Service) runBroadcastLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.publish()
+			snapshot := s.publish()
+			s.recordCandles(snapshot, time.Now())
 		}
 	}
 }
 
-func (s *Service) publish() {
+func (s *Service) publish() *Snapshot {
 	snapshot := s.buildSnapshot()
 	s.mu.Lock()
 	s.snapshot = snapshot
@@ -365,9 +413,74 @@ func (s *Service) publish() {
 	data, err := json.Marshal(wsMessage{Type: "allocation", Data: snapshot})
 	if err != nil {
 		log.Printf("编码资产配置快照失败: %v", err)
-		return
+		return snapshot
 	}
 	s.broadcast(data)
+	return snapshot
+}
+
+// recordCandles 把每 500ms 的组合快照聚合成 1 秒 K 线, 跨秒时写入已完成的蜡烛。
+// 普通资产记录占比与持仓价值 OHLC, 另用 TotalAssetSymbol 记录组合总资产价值 OHLC。
+func (s *Service) recordCandles(snapshot *Snapshot, now time.Time) {
+	if snapshot == nil {
+		return
+	}
+
+	bucket := now.Unix()
+	var completed []store.AllocationCandle
+
+	s.candleMu.Lock()
+	writer := s.candleWriter
+	if writer == nil {
+		s.candleMu.Unlock()
+		return
+	}
+	if s.candles == nil {
+		s.candles = make(map[string]*candleAccum)
+	}
+
+	update := func(key string, weight, value, targetWeight float64) {
+		acc := s.candles[key]
+		if acc == nil {
+			s.candles[key] = newCandleAccum(bucket, weight, value, targetWeight)
+			return
+		}
+		if acc.bucket != bucket {
+			completed = append(completed, acc.toStore(key))
+			s.candles[key] = newCandleAccum(bucket, weight, value, targetWeight)
+			return
+		}
+		acc.update(weight, value, targetWeight)
+	}
+
+	for _, row := range snapshot.Rows {
+		if row.Symbol == "" || row.Price <= 0 {
+			continue // 没有可用报价时不记录, 避免产生错误的零值 K 线
+		}
+		update(row.Symbol, row.CurrentWeight, row.CurrentValue, row.TargetWeight)
+	}
+	if snapshot.TotalValue > 0 {
+		update(store.TotalAssetSymbol, 0, snapshot.TotalValue, 0)
+	}
+
+	shouldPrune := s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= klinePruneInterval
+	if shouldPrune {
+		s.lastPrune = now
+	}
+	s.candleMu.Unlock()
+
+	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if len(completed) > 0 {
+		if err := writer.UpsertAllocationCandles(writeCtx, completed); err != nil {
+			log.Printf("写入 K 线数据失败: %v", err)
+		}
+	}
+	if shouldPrune {
+		if err := writer.PruneAllocationCandles(writeCtx, now.Add(-klineRetention).Unix()); err != nil {
+			log.Printf("清理历史 K 线失败: %v", err)
+		}
+	}
 }
 
 func (s *Service) currentSnapshot() *Snapshot {

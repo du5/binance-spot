@@ -88,3 +88,75 @@ func TestListRebalancesEmpty(t *testing.T) {
 		t.Fatalf("runs = %#v, want empty slice", runs)
 	}
 }
+
+func TestAllocationCandles(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "candles.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	makeCandle := func(symbol string, ts int64, weight, value float64) AllocationCandle {
+		return AllocationCandle{
+			Symbol: symbol, Ts: ts,
+			WeightOpen: weight, WeightHigh: weight + 1, WeightLow: weight - 1, WeightClose: weight,
+			ValueOpen: value, ValueHigh: value + 2, ValueLow: value - 2, ValueClose: value,
+			TargetWeight: 40,
+		}
+	}
+	if err := st.UpsertAllocationCandles(ctx, []AllocationCandle{
+		makeCandle("BTCUSDT", 100, 40, 400),
+		makeCandle("BTCUSDT", 101, 41, 410),
+		makeCandle(TotalAssetSymbol, 100, 0, 1000),
+	}); err != nil {
+		t.Fatalf("UpsertAllocationCandles: %v", err)
+	}
+	// 同一 (symbol, ts) 应覆盖更新, 不产生重复行。
+	if err := st.UpsertAllocationCandles(ctx, []AllocationCandle{
+		makeCandle("BTCUSDT", 100, 42, 420),
+	}); err != nil {
+		t.Fatalf("UpsertAllocationCandles overwrite: %v", err)
+	}
+
+	latest, err := st.ListRecentAllocationCandles(ctx, "BTCUSDT", 1)
+	if err != nil {
+		t.Fatalf("ListRecentAllocationCandles latest: %v", err)
+	}
+	if len(latest) != 1 || latest[0].Ts != 101 {
+		t.Fatalf("latest = %#v, want ts 101", latest)
+	}
+
+	candles, err := st.ListRecentAllocationCandles(ctx, "BTCUSDT", 10)
+	if err != nil {
+		t.Fatalf("ListRecentAllocationCandles: %v", err)
+	}
+	if len(candles) != 2 || candles[0].Ts != 100 || candles[1].Ts != 101 {
+		t.Fatalf("candles = %#v, want ts 100 then 101", candles)
+	}
+	if candles[0].WeightOpen != 42 || candles[0].WeightClose != 42 || candles[0].ValueClose != 420 {
+		t.Fatalf("overwritten candle = %#v, want weight 42 value 420", candles[0])
+	}
+	if candles[0].TargetWeight != 40 {
+		t.Fatalf("target weight = %v, want 40", candles[0].TargetWeight)
+	}
+
+	total, err := st.ListRecentAllocationCandles(ctx, TotalAssetSymbol, 10)
+	if err != nil {
+		t.Fatalf("ListRecentAllocationCandles total: %v", err)
+	}
+	if len(total) != 1 || total[0].ValueClose != 1000 {
+		t.Fatalf("total candles = %#v, want value 1000", total)
+	}
+
+	if err := st.PruneAllocationCandles(ctx, 101); err != nil {
+		t.Fatalf("PruneAllocationCandles: %v", err)
+	}
+	candles, err = st.ListRecentAllocationCandles(ctx, "BTCUSDT", 10)
+	if err != nil {
+		t.Fatalf("ListRecentAllocationCandles after prune: %v", err)
+	}
+	if len(candles) != 1 || candles[0].Ts != 101 {
+		t.Fatalf("candles after prune = %#v, want only ts 101", candles)
+	}
+}

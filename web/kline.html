@@ -1,0 +1,961 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>资产 K 线</title>
+<style>
+  :root {
+    --bg: #0b0e11;
+    --panel: #11151b;
+    --panel-2: #161b22;
+    --border: #232a35;
+    --border-2: #2b3442;
+    --text: #e7ebf0;
+    --muted: #8b95a7;
+    --green: #0ecb81;
+    --red: #f6465d;
+    --accent: #f0b90b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .back {
+    color: var(--accent);
+    text-decoration: none;
+    font-weight: 600;
+    padding: 5px 10px;
+    border: 1px solid var(--border-2);
+    border-radius: 8px;
+    white-space: nowrap;
+  }
+  .back:hover { border-color: var(--accent); }
+  .title { font-size: 15px; font-weight: 700; white-space: nowrap; }
+  .title .sub { color: #6f7a8a; font-size: 11px; font-weight: 400; margin-left: 6px; }
+  select {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border-2);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font: inherit;
+    outline: none;
+    min-width: 92px;
+  }
+  select:focus { border-color: var(--accent); }
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--border-2);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .seg button {
+    background: var(--panel-2);
+    color: var(--muted);
+    border: none;
+    border-right: 1px solid var(--border-2);
+    padding: 6px 11px;
+    font: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .seg button:last-child { border-right: none; }
+  .seg button:hover { color: var(--text); }
+  .seg button.active { background: var(--accent); color: #11151b; font-weight: 700; }
+  .spacer { flex: 1; }
+  .quote { display: flex; align-items: baseline; gap: 10px; }
+  #price { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #change { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .up { color: var(--green); }
+  .down { color: var(--red); }
+  .badge {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .badge.ok { color: var(--green); background: rgba(14, 203, 129, .12); border-color: rgba(14, 203, 129, .3); }
+  .badge.bad { color: var(--red); background: rgba(246, 70, 93, .12); border-color: rgba(246, 70, 93, .3); }
+  .badge.idle { color: var(--muted); background: rgba(139, 149, 167, .12); border-color: rgba(139, 149, 167, .3); }
+  .chart-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    padding: 8px 10px 4px;
+    background: var(--bg);
+  }
+  canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+  .hint {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #6f7a8a;
+    font-size: 14px;
+    pointer-events: none;
+  }
+  .stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    padding: 8px 16px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .stats div { display: flex; gap: 5px; align-items: baseline; white-space: nowrap; }
+  .stats b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stats .note { margin-left: auto; color: #5e6879; white-space: normal; }
+  @media (max-width: 760px) {
+    .title .sub { display: none; }
+    #price { font-size: 16px; }
+    .stats .note { display: none; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="/">← 看板</a>
+  <div class="title"><span id="view-title">资产 K 线</span><span class="sub">/ws · 组合快照</span></div>
+  <div class="seg" id="metric-tabs">
+    <button type="button" data-metric="total">总资产</button>
+    <button type="button" data-metric="weight">资产占比</button>
+    <button type="button" data-metric="value">持仓价值</button>
+  </div>
+  <select id="asset" aria-label="选择资产"></select>
+  <div class="seg" id="intervals">
+    <button type="button" data-sec="1">1秒</button>
+    <button type="button" data-sec="2">2秒</button>
+    <button type="button" data-sec="5">5秒</button>
+    <button type="button" data-sec="10">10秒</button>
+    <button type="button" data-sec="30">30秒</button>
+  </div>
+  <div class="spacer"></div>
+  <div class="quote">
+    <span id="price" class="up">--</span>
+    <span id="change">--</span>
+  </div>
+  <span class="badge idle" id="conn">连接中</span>
+</header>
+
+<div class="chart-wrap">
+  <canvas id="chart"></canvas>
+  <div class="hint" id="hint">等待实时数据…</div>
+</div>
+
+<footer class="stats">
+  <div><span>开</span><b id="o">--</b></div>
+  <div><span>高</span><b id="h">--</b></div>
+  <div><span>低</span><b id="l">--</b></div>
+  <div><span>收</span><b id="c">--</b></div>
+  <div><span>区间高</span><b id="hh">--</b></div>
+  <div><span>区间低</span><b id="ll">--</b></div>
+  <div><span>目标</span><b id="target">--</b></div>
+  <div><span>更新</span><b id="updated">--</b></div>
+  <div class="note">数据：后端每 500ms 将组合快照（各资产占比、持仓价值、组合总资产）聚合成 1 秒 K 线写入 SQLite（保留 24 小时），行情订阅常驻，无人访问时也持续记录；页面先加载历史，再通过 /ws 实时更新。</div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  var UP = "#0ecb81";
+  var DOWN = "#f6465d";
+  var GRID = "rgba(255,255,255,0.06)";
+  var AXIS_TEXT = "#7d8797";
+  var CROSS = "rgba(255,255,255,0.35)";
+  var ACCENT = "#f0b90b";
+  var VISIBLE_CANDLES = 90;
+  var INTERVALS = [1, 2, 5, 10, 30];
+  var METRICS = ["total", "weight", "value"];
+  var FONT = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+
+  var canvas = document.getElementById("chart");
+  var ctx = canvas.getContext("2d");
+  var assetSelect = document.getElementById("asset");
+  var intervalBox = document.getElementById("intervals");
+  var metricTabs = document.getElementById("metric-tabs");
+  var hintEl = document.getElementById("hint");
+
+  var state = {
+    symbols: new Map(),
+    latest: new Map(),
+    totalValue: 0,
+    assets: [],
+    asset: null,
+    metric: "total",
+    intervalSec: 1,
+    candles: [],
+    targetWeight: 0,
+    historyKey: null,
+    loadingHistory: false,
+    historyToken: 0,
+    connected: false,
+    hasConnectedOnce: false,
+    crosshair: null,
+    lastUpdated: null,
+    ws: null,
+    retryTimer: null
+  };
+
+  try {
+    var savedMetric = localStorage.getItem("kline_metric");
+    if (METRICS.indexOf(savedMetric) >= 0) state.metric = savedMetric;
+    var savedInterval = Number(localStorage.getItem("kline_interval"));
+    if (INTERVALS.indexOf(savedInterval) >= 0) state.intervalSec = savedInterval;
+  } catch (e) {}
+
+  var urlParams = new URLSearchParams(location.search);
+  var urlMetric = urlParams.get("metric");
+  if (urlMetric && METRICS.indexOf(urlMetric) >= 0) state.metric = urlMetric;
+  var urlAsset = urlParams.get("asset");
+  if (urlAsset) state.asset = urlAsset.toUpperCase();
+
+  function esc(value) {
+    return String(value === null || value === undefined ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+    });
+  }
+
+  function fmtWeight(value) {
+    if (value === null || value === undefined || !isFinite(value)) return "--";
+    return Number(value).toFixed(2) + "%";
+  }
+
+  function fmtUsdt(value) {
+    if (value === null || value === undefined || !isFinite(value)) return "--";
+    return Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function fmtMetric(value, metric) {
+    return metric === "weight" ? fmtWeight(value) : fmtUsdt(value);
+  }
+
+  function fmtTime(ts, withSeconds) {
+    var d = new Date(ts);
+    var hh = String(d.getHours()).padStart(2, "0");
+    var mm = String(d.getMinutes()).padStart(2, "0");
+    if (!withSeconds) return hh + ":" + mm;
+    return hh + ":" + mm + ":" + String(d.getSeconds()).padStart(2, "0");
+  }
+
+  function metricTitle() {
+    if (state.metric === "total") return "组合总资产 (USDT)";
+    var asset = state.asset || "--";
+    if (state.metric === "weight") return asset + " 资产占比 (%)";
+    return asset + " 持仓价值 (USDT)";
+  }
+
+  function setConn(text, cls) {
+    var el = document.getElementById("conn");
+    el.className = "badge " + cls;
+    el.textContent = text;
+  }
+
+  function scheduleReconnect() {
+    if (state.retryTimer) return;
+    state.retryTimer = setTimeout(function () {
+      state.retryTimer = null;
+      connect();
+    }, 2000);
+  }
+
+  function readyForHistory() {
+    if (state.metric === "total") return true;
+    return !!(state.asset && state.symbols.has(state.asset));
+  }
+
+  function historyKey() {
+    return state.metric + "|" + (state.metric === "total" ? "" : (state.asset || "")) + "|" + state.intervalSec;
+  }
+
+  function connect() {
+    if (state.ws && (state.ws.readyState === WebSocket.CONNECTING || state.ws.readyState === WebSocket.OPEN)) return;
+
+    var protocol = location.protocol === "https:" ? "wss://" : "ws://";
+    setConn("连接中", "idle");
+
+    var socket;
+    try {
+      socket = new WebSocket(protocol + location.host + "/ws");
+    } catch (e) {
+      setConn("连接失败", "bad");
+      scheduleReconnect();
+      return;
+    }
+    state.ws = socket;
+
+    socket.onopen = function () {
+      state.connected = true;
+      setConn("实时", "ok");
+      if (state.hasConnectedOnce && readyForHistory()) {
+        // 重连后刷新历史, 补齐断开期间的数据
+        resetHistory();
+        loadHistory();
+      }
+      state.hasConnectedOnce = true;
+    };
+    socket.onmessage = function (event) {
+      try {
+        var message = JSON.parse(event.data);
+        if (message && message.type === "allocation" && message.data) {
+          handleSnapshot(message.data);
+        }
+      } catch (e) {
+        // ignore malformed message
+      }
+    };
+    socket.onclose = function () {
+      state.connected = false;
+      state.ws = null;
+      setConn("已断开 · 重连中", "bad");
+      scheduleReconnect();
+      render();
+    };
+    socket.onerror = function () {
+      if (socket) {
+        try { socket.close(); } catch (e) {}
+      }
+    };
+  }
+
+  function sameAssets(list) {
+    if (list.length !== state.assets.length) return false;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] !== state.assets[i]) return false;
+    }
+    return true;
+  }
+
+  function rebuildAssetSelect() {
+    if (!state.assets.length) return;
+    var chosen = state.asset;
+    if (!chosen) {
+      try { chosen = localStorage.getItem("kline_asset"); } catch (e) {}
+    }
+    if (!chosen || state.assets.indexOf(chosen) < 0) {
+      chosen = state.assets.indexOf("BTC") >= 0 ? "BTC" : state.assets[0];
+    }
+    state.asset = chosen;
+    assetSelect.innerHTML = state.assets.map(function (asset) {
+      return '<option value="' + esc(asset) + '">' + esc(asset) + "</option>";
+    }).join("");
+    assetSelect.value = chosen;
+  }
+
+  function currentLiveValue() {
+    if (state.metric === "total") {
+      if (!(state.totalValue > 0)) return null;
+      return { value: state.totalValue, target: 0 };
+    }
+    if (!state.asset) return null;
+    var info = state.latest.get(state.asset);
+    if (!info) return null;
+    if (state.metric === "weight") {
+      return { value: info.weight, target: info.targetWeight };
+    }
+    if (!(info.value > 0)) return null;
+    return { value: info.value, target: 0 };
+  }
+
+  function handleSnapshot(data) {
+    var rows = Array.isArray(data.rows) ? data.rows : [];
+    var now = Date.now();
+    var seen = [];
+
+    state.totalValue = Number(data.total_value) || 0;
+
+    rows.forEach(function (row) {
+      if (!row || !row.asset) return;
+      var asset = String(row.asset).toUpperCase();
+      var symbol = row.symbol ? String(row.symbol).toUpperCase() : asset;
+      state.symbols.set(asset, symbol);
+      state.latest.set(asset, {
+        symbol: symbol,
+        weight: Number(row.current_weight) || 0,
+        value: Number(row.current_value) || 0,
+        targetWeight: Number(row.target_weight) || 0
+      });
+      seen.push(asset);
+    });
+
+    if (!sameAssets(seen)) {
+      state.assets = seen;
+      rebuildAssetSelect();
+    } else if (!state.asset && state.assets.length) {
+      rebuildAssetSelect();
+    }
+
+    state.lastUpdated = data.updated_at || new Date(now).toISOString();
+
+    if (readyForHistory()) {
+      var key = historyKey();
+      if (state.historyKey !== key && !state.loadingHistory) {
+        loadHistory();
+      } else if (state.historyKey === key && !state.loadingHistory) {
+        var live = currentLiveValue();
+        if (live) {
+          if (state.metric === "weight" && live.target > 0) state.targetWeight = live.target;
+          applyLiveValue(live.value, now);
+        }
+      }
+    }
+    render();
+  }
+
+  function resetHistory() {
+    state.historyToken++;
+    state.historyKey = null;
+    state.loadingHistory = false;
+    state.candles = [];
+    state.targetWeight = 0;
+    state.crosshair = null;
+  }
+
+  function loadHistory() {
+    if (!readyForHistory()) return;
+
+    var metric = state.metric;
+    var interval = state.intervalSec;
+    var symbol = "";
+    if (metric !== "total") {
+      symbol = state.symbols.get(state.asset) || "";
+      if (!symbol) return;
+    }
+
+    var token = ++state.historyToken;
+    state.historyKey = historyKey();
+    state.loadingHistory = true;
+    state.candles = [];
+    state.targetWeight = 0;
+    render();
+
+    var url = "/api/kline?metric=" + encodeURIComponent(metric) +
+      "&interval=" + interval +
+      "&limit=" + VISIBLE_CANDLES;
+    if (metric !== "total") {
+      url += "&symbol=" + encodeURIComponent(symbol);
+    }
+
+    fetch(url)
+      .then(function (response) {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(function (data) {
+        if (token !== state.historyToken) return;
+        var list = Array.isArray(data.candles) ? data.candles : [];
+        state.candles = list.map(function (c) {
+          return { t: Number(c.t), o: Number(c.o), h: Number(c.h), l: Number(c.l), c: Number(c.c) };
+        });
+        state.targetWeight = metric === "weight" ? (Number(data.target_weight) || 0) : 0;
+        state.loadingHistory = false;
+
+        var live = currentLiveValue();
+        if (live) {
+          if (metric === "weight" && live.target > 0) state.targetWeight = live.target;
+          applyLiveValue(live.value, Date.now());
+        }
+        render();
+      })
+      .catch(function () {
+        if (token !== state.historyToken) return;
+        state.candles = [];
+        state.targetWeight = 0;
+        state.loadingHistory = false;
+        var live = currentLiveValue();
+        if (live) {
+          if (metric === "weight" && live.target > 0) state.targetWeight = live.target;
+          applyLiveValue(live.value, Date.now());
+        }
+        render();
+      });
+  }
+
+  function applyLiveValue(value, nowMs) {
+    if (state.loadingHistory) return;
+    var intervalMs = state.intervalSec * 1000;
+    var bucket = Math.floor(nowMs / intervalMs) * intervalMs;
+    var candles = state.candles;
+    var last = candles.length ? candles[candles.length - 1] : null;
+
+    if (!last || bucket > last.t) {
+      candles.push({ t: bucket, o: value, h: value, l: value, c: value });
+      if (candles.length > VISIBLE_CANDLES * 4) {
+        candles.splice(0, candles.length - VISIBLE_CANDLES * 4);
+      }
+      return;
+    }
+    if (bucket === last.t) {
+      if (value > last.h) last.h = value;
+      if (value < last.l) last.l = value;
+      last.c = value;
+      return;
+    }
+    for (var i = candles.length - 1; i >= 0; i--) {
+      if (candles[i].t === bucket) {
+        if (value > candles[i].h) candles[i].h = value;
+        if (value < candles[i].l) candles[i].l = value;
+        candles[i].c = value;
+        break;
+      }
+      if (candles[i].t < bucket) break;
+    }
+  }
+
+  function syncMetricButtons() {
+    var buttons = metricTabs.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].classList.toggle("active", buttons[i].getAttribute("data-metric") === state.metric);
+    }
+  }
+
+  function syncIntervalButtons() {
+    var buttons = intervalBox.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].classList.toggle("active", Number(buttons[i].getAttribute("data-sec")) === state.intervalSec);
+    }
+  }
+
+  function updateAssetVisibility() {
+    assetSelect.style.display = state.metric === "total" ? "none" : "";
+  }
+
+  metricTabs.addEventListener("click", function (event) {
+    var button = event.target.closest("button[data-metric]");
+    if (!button) return;
+    var metric = button.getAttribute("data-metric");
+    if (METRICS.indexOf(metric) < 0) return;
+    state.metric = metric;
+    syncMetricButtons();
+    updateAssetVisibility();
+    try { localStorage.setItem("kline_metric", metric); } catch (e) {}
+    resetHistory();
+    if (readyForHistory()) {
+      loadHistory();
+    }
+    render();
+  });
+
+  assetSelect.addEventListener("change", function () {
+    state.asset = assetSelect.value;
+    try { localStorage.setItem("kline_asset", state.asset); } catch (e) {}
+    resetHistory();
+    loadHistory();
+    render();
+  });
+
+  intervalBox.addEventListener("click", function (event) {
+    var button = event.target.closest("button[data-sec]");
+    if (!button) return;
+    var sec = Number(button.getAttribute("data-sec"));
+    if (INTERVALS.indexOf(sec) < 0) return;
+    state.intervalSec = sec;
+    syncIntervalButtons();
+    try { localStorage.setItem("kline_interval", String(sec)); } catch (e) {}
+    resetHistory();
+    loadHistory();
+    render();
+  });
+
+  function chartView(candles) {
+    var intervalMs = state.intervalSec * 1000;
+    var view = { candles: [], anchor: 0, intervalMs: intervalMs };
+    if (!candles.length) {
+      view.anchor = Math.floor(Date.now() / intervalMs) * intervalMs;
+      return view;
+    }
+    var lastT = candles[candles.length - 1].t;
+    var nowBucket = Math.floor(Date.now() / intervalMs) * intervalMs;
+    var anchor = state.connected ? Math.max(lastT, nowBucket) : lastT;
+    var windowStart = anchor - (VISIBLE_CANDLES - 1) * intervalMs;
+    var visible = [];
+    for (var i = 0; i < candles.length; i++) {
+      if (candles[i].t >= windowStart && candles[i].t <= anchor) visible.push(candles[i]);
+    }
+    view.candles = visible;
+    view.anchor = anchor;
+    return view;
+  }
+
+  function resetStats() {
+    ["o", "h", "l", "c", "hh", "ll", "target", "updated"].forEach(function (id) {
+      document.getElementById(id).textContent = "--";
+    });
+  }
+
+  function render() {
+    document.getElementById("view-title").textContent = metricTitle();
+
+    var view = chartView(state.candles);
+    var candles = view.candles;
+    var hasData = candles.length > 0;
+
+    hintEl.style.display = hasData ? "none" : "flex";
+    if (hasData) {
+      hintEl.textContent = "";
+    } else if (state.loadingHistory) {
+      hintEl.textContent = "加载历史 K 线…";
+    } else if (state.metric === "total") {
+      hintEl.textContent = "等待组合快照…";
+    } else {
+      hintEl.textContent = state.asset ? "等待 " + state.asset + " 实时数据…" : "等待实时行情…";
+    }
+
+    var priceEl = document.getElementById("price");
+    var changeEl = document.getElementById("change");
+    if (!hasData) {
+      priceEl.textContent = "--";
+      priceEl.className = "up";
+      changeEl.textContent = "--";
+      changeEl.className = "";
+      resetStats();
+      drawChart(view);
+      return;
+    }
+
+    var lastCandle = candles[candles.length - 1];
+    var last = lastCandle.c;
+    var firstOpen = candles[0].o;
+
+    priceEl.textContent = fmtMetric(last, state.metric);
+    priceEl.className = last >= lastCandle.o ? "up" : "down";
+
+    if (state.metric === "weight") {
+      var diff = last - firstOpen;
+      changeEl.textContent = (diff >= 0 ? "+" : "") + diff.toFixed(2) + " pp";
+      changeEl.className = diff >= 0 ? "up" : "down";
+    } else {
+      var pct = firstOpen > 0 ? (last - firstOpen) / firstOpen * 100 : 0;
+      changeEl.textContent = (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%";
+      changeEl.className = pct >= 0 ? "up" : "down";
+    }
+
+    document.getElementById("o").textContent = fmtMetric(lastCandle.o, state.metric);
+    document.getElementById("h").textContent = fmtMetric(lastCandle.h, state.metric);
+    document.getElementById("l").textContent = fmtMetric(lastCandle.l, state.metric);
+    document.getElementById("c").textContent = fmtMetric(lastCandle.c, state.metric);
+
+    var periodHigh = -Infinity;
+    var periodLow = Infinity;
+    for (var i = 0; i < candles.length; i++) {
+      if (candles[i].h > periodHigh) periodHigh = candles[i].h;
+      if (candles[i].l < periodLow) periodLow = candles[i].l;
+    }
+    document.getElementById("hh").textContent = fmtMetric(periodHigh, state.metric);
+    document.getElementById("ll").textContent = fmtMetric(periodLow, state.metric);
+    document.getElementById("target").textContent =
+      state.metric === "weight" && state.targetWeight > 0 ? fmtWeight(state.targetWeight) : "--";
+    document.getElementById("updated").textContent =
+      state.lastUpdated ? fmtTime(new Date(state.lastUpdated).getTime(), true) : "--";
+
+    drawChart(view);
+  }
+
+  function drawTag(text, x, y, bg) {
+    ctx.font = "600 " + FONT;
+    var width = Math.max(56, ctx.measureText(text).width + 12);
+    var height = 18;
+    var top = y - height / 2;
+    if (ctx.roundRect) {
+      ctx.beginPath();
+      ctx.roundRect(x, top, width, height, 4);
+      ctx.fillStyle = bg;
+      ctx.fill();
+    } else {
+      ctx.fillStyle = bg;
+      ctx.fillRect(x, top, width, height);
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x + 6, y);
+  }
+
+  function drawChart(view) {
+    var rect = canvas.getBoundingClientRect();
+    var cssW = rect.width;
+    var cssH = rect.height;
+    if (cssW < 20 || cssH < 20) return;
+
+    var dpr = window.devicePixelRatio || 1;
+    var pixelW = Math.floor(cssW * dpr);
+    var pixelH = Math.floor(cssH * dpr);
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    var margin = { left: 10, right: 108, top: 14, bottom: 26 };
+    var plotW = cssW - margin.left - margin.right;
+    var plotH = cssH - margin.top - margin.bottom;
+    if (plotW < 20 || plotH < 20) return;
+    var plotRight = margin.left + plotW;
+    var plotBottom = margin.top + plotH;
+
+    var candles = view.candles;
+    var anchor = view.anchor;
+    var intervalMs = view.intervalMs;
+    var metric = state.metric;
+    var fmt = function (value) { return fmtMetric(value, metric); };
+
+    var minP = 0;
+    var maxP = 0;
+    if (candles.length) {
+      minP = Infinity;
+      maxP = -Infinity;
+      for (var i = 0; i < candles.length; i++) {
+        if (candles[i].l < minP) minP = candles[i].l;
+        if (candles[i].h > maxP) maxP = candles[i].h;
+      }
+      if (metric === "weight" && state.targetWeight > 0) {
+        if (state.targetWeight < minP) minP = state.targetWeight;
+        if (state.targetWeight > maxP) maxP = state.targetWeight;
+      }
+      if (minP === maxP) {
+        var zeroPad = Math.max(Math.abs(minP) * 0.001, 0.00000001);
+        minP -= zeroPad;
+        maxP += zeroPad;
+      }
+      var padding = (maxP - minP) * 0.08;
+      minP -= padding;
+      maxP += padding;
+    }
+
+    ctx.font = FONT;
+    if (!candles.length) {
+      for (var g = 0; g <= 5; g++) {
+        var gy = margin.top + plotH * g / 5;
+        ctx.strokeStyle = GRID;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(margin.left, gy);
+        ctx.lineTo(plotRight, gy);
+        ctx.stroke();
+      }
+      return;
+    }
+
+    var yOf = function (value) {
+      return margin.top + (maxP - value) / (maxP - minP) * plotH;
+    };
+
+    // 水平网格与数值刻度
+    ctx.textBaseline = "middle";
+    for (var g2 = 0; g2 <= 5; g2++) {
+      var y = margin.top + plotH * g2 / 5;
+      ctx.strokeStyle = GRID;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(margin.left, y);
+      ctx.lineTo(plotRight, y);
+      ctx.stroke();
+      var gridValue = maxP - (maxP - minP) * g2 / 5;
+      ctx.fillStyle = AXIS_TEXT;
+      ctx.textAlign = "left";
+      ctx.fillText(fmt(gridValue), plotRight + 6, y);
+    }
+
+    var slot = plotW / VISIBLE_CANDLES;
+
+    // 竖网格与时间刻度（按时间桶均匀分布，空档不会压缩时间轴）
+    var maxLabels = Math.max(2, Math.floor(plotW / 96));
+    var labelStep = Math.max(1, Math.ceil(VISIBLE_CANDLES / maxLabels));
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (var li = 0; li < VISIBLE_CANDLES; li += labelStep) {
+      var lx = plotRight - (li + 0.5) * slot;
+      if (lx < margin.left) continue;
+      ctx.strokeStyle = GRID;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(lx, margin.top);
+      ctx.lineTo(lx, plotBottom);
+      ctx.stroke();
+      var labelTime = anchor - li * intervalMs;
+      ctx.fillStyle = AXIS_TEXT;
+      ctx.fillText(fmtTime(labelTime, state.intervalSec < 10), lx, plotBottom + 6);
+    }
+
+    // 目标占比参考线
+    if (metric === "weight" && state.targetWeight > 0) {
+      var targetY = yOf(state.targetWeight);
+      ctx.save();
+      ctx.strokeStyle = "rgba(240,185,11,0.55)";
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(margin.left, targetY);
+      ctx.lineTo(plotRight, targetY);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = ACCENT;
+      ctx.font = "600 " + FONT;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText("目标 " + fmtWeight(state.targetWeight), margin.left + 6, targetY - 3);
+      ctx.font = FONT;
+    }
+
+    // 蜡烛
+    var bodyWidth = Math.max(2, Math.min(12, slot * 0.62));
+    var byBucket = new Map();
+    for (var ci = 0; ci < candles.length; ci++) {
+      var candle = candles[ci];
+      byBucket.set(candle.t, candle);
+      var offset = (anchor - candle.t) / intervalMs;
+      if (offset < 0 || offset >= VISIBLE_CANDLES) continue;
+      var cx = plotRight - (offset + 0.5) * slot;
+      var yOpen = yOf(candle.o);
+      var yClose = yOf(candle.c);
+      var yHigh = yOf(candle.h);
+      var yLow = yOf(candle.l);
+      var up = candle.c >= candle.o;
+      ctx.strokeStyle = up ? UP : DOWN;
+      ctx.fillStyle = up ? UP : DOWN;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, yHigh);
+      ctx.lineTo(cx, yLow);
+      ctx.stroke();
+      var topY = Math.min(yOpen, yClose);
+      var bodyH = Math.max(1, Math.abs(yClose - yOpen));
+      ctx.fillRect(cx - bodyWidth / 2, topY, bodyWidth, bodyH);
+    }
+
+    // 最新值虚线 + 标签
+    var latest = candles[candles.length - 1];
+    var lastY = yOf(latest.c);
+    ctx.save();
+    ctx.strokeStyle = "rgba(240,185,11,0.6)";
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(margin.left, lastY);
+    ctx.lineTo(plotRight, lastY);
+    ctx.stroke();
+    ctx.restore();
+    drawTag(fmt(latest.c), plotRight + 3, lastY, latest.c >= latest.o ? UP : DOWN);
+
+    // 十字线
+    if (state.crosshair) {
+      var chx = state.crosshair.x;
+      var chy = state.crosshair.y;
+      if (chx >= margin.left && chx <= plotRight && chy >= margin.top && chy <= plotBottom) {
+        ctx.save();
+        ctx.strokeStyle = CROSS;
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(chx, margin.top);
+        ctx.lineTo(chx, plotBottom);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(margin.left, chy);
+        ctx.lineTo(plotRight, chy);
+        ctx.stroke();
+        ctx.restore();
+
+        var hoverValue = maxP - (chy - margin.top) / plotH * (maxP - minP);
+        drawTag(fmt(hoverValue), plotRight + 3, chy, "#3a4352");
+
+        var slotIndex = Math.floor((plotRight - chx) / slot);
+        var bucketMs = anchor - slotIndex * intervalMs;
+        var hovered = byBucket.get(bucketMs);
+        if (hovered) {
+          var lines = [
+            fmtTime(hovered.t, true),
+            "开 " + fmt(hovered.o),
+            "高 " + fmt(hovered.h),
+            "低 " + fmt(hovered.l),
+            "收 " + fmt(hovered.c)
+          ];
+          var boxW = 154;
+          var lineH = 17;
+          var boxH = lines.length * lineH + 12;
+          var bx = chx + 14;
+          if (bx + boxW > plotRight) bx = chx - boxW - 14;
+          if (bx < margin.left) bx = margin.left;
+          var by = chy + 14;
+          if (by + boxH > plotBottom) by = chy - boxH - 14;
+          if (by < margin.top) by = margin.top;
+
+          ctx.fillStyle = "rgba(17,21,27,0.94)";
+          ctx.strokeStyle = "#2b3442";
+          ctx.lineWidth = 1;
+          if (ctx.roundRect) {
+            ctx.beginPath();
+            ctx.roundRect(bx, by, boxW, boxH, 8);
+            ctx.fill();
+            ctx.stroke();
+          } else {
+            ctx.fillRect(bx, by, boxW, boxH);
+            ctx.strokeRect(bx, by, boxW, boxH);
+          }
+
+          ctx.font = FONT;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          for (var k = 0; k < lines.length; k++) {
+            if (k === 0) ctx.fillStyle = "#e7ebf0";
+            else if (k === 1 || k === 4) ctx.fillStyle = hovered.c >= hovered.o ? UP : DOWN;
+            else ctx.fillStyle = AXIS_TEXT;
+            ctx.fillText(lines[k], bx + 9, by + 7 + k * lineH);
+          }
+        }
+      }
+    }
+  }
+
+  canvas.addEventListener("mousemove", function (event) {
+    var rect = canvas.getBoundingClientRect();
+    state.crosshair = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    render();
+  });
+  canvas.addEventListener("mouseleave", function () {
+    state.crosshair = null;
+    render();
+  });
+
+  if (window.ResizeObserver) {
+    new ResizeObserver(function () { render(); }).observe(document.querySelector(".chart-wrap"));
+  } else {
+    window.addEventListener("resize", render);
+  }
+
+  syncMetricButtons();
+  syncIntervalButtons();
+  updateAssetVisibility();
+  rebuildAssetSelect();
+  if (state.metric === "total") {
+    loadHistory();
+  }
+  render();
+  connect();
+})();
+</script>
+</body>
+</html>

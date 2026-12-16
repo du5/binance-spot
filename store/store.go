@@ -36,6 +36,26 @@ type OrderRecord struct {
 	Error       string    `json:"error,omitempty"`
 }
 
+// TotalAssetSymbol 是组合总资产 K 线在 allocation_candles 中的保留 symbol。
+const TotalAssetSymbol = "__TOTAL__"
+
+// AllocationCandle 是 1 秒精度的组合快照 K 线。
+// 普通资产记录占比(百分点)和持仓价值(USDT)的 OHLC;
+// 总资产行(Symbol=TotalAssetSymbol)只使用 Value 字段。
+type AllocationCandle struct {
+	Symbol       string
+	Ts           int64
+	WeightOpen   float64
+	WeightHigh   float64
+	WeightLow    float64
+	WeightClose  float64
+	ValueOpen    float64
+	ValueHigh    float64
+	ValueLow     float64
+	ValueClose   float64
+	TargetWeight float64
+}
+
 // Recorder 由 spot 包在再平衡过程中调用, 用于持久化运行记录。
 type Recorder interface {
 	StartRebalance(ctx context.Context, startedAt time.Time) (int64, error)
@@ -125,6 +145,20 @@ func Open(path string) (*Store, error) {
 			error TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_orders_run ON orders(rebalance_id);`,
+		`CREATE TABLE IF NOT EXISTS allocation_candles (
+			symbol TEXT NOT NULL,
+			ts INTEGER NOT NULL,
+			weight_open REAL NOT NULL DEFAULT 0,
+			weight_high REAL NOT NULL DEFAULT 0,
+			weight_low REAL NOT NULL DEFAULT 0,
+			weight_close REAL NOT NULL DEFAULT 0,
+			value_open REAL NOT NULL DEFAULT 0,
+			value_high REAL NOT NULL DEFAULT 0,
+			value_low REAL NOT NULL DEFAULT 0,
+			value_close REAL NOT NULL DEFAULT 0,
+			target_weight REAL NOT NULL DEFAULT 0,
+			PRIMARY KEY (symbol, ts)
+		);`,
 	}
 	for _, statement := range schema {
 		if _, err := db.Exec(statement); err != nil {
@@ -324,4 +358,104 @@ func (s *Store) listOrders(ctx context.Context, runID int64) ([]OrderRecord, err
 		return nil, fmt.Errorf("遍历订单记录失败: %w", err)
 	}
 	return orders, nil
+}
+
+// UpsertAllocationCandles 批量写入或更新 1 秒组合快照 K 线。
+func (s *Store) UpsertAllocationCandles(ctx context.Context, candles []AllocationCandle) error {
+	if len(candles) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("开始 K 线事务失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO allocation_candles(
+			symbol, ts,
+			weight_open, weight_high, weight_low, weight_close,
+			value_open, value_high, value_low, value_close,
+			target_weight
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(symbol, ts) DO UPDATE SET
+			weight_open = excluded.weight_open, weight_high = excluded.weight_high,
+			weight_low = excluded.weight_low, weight_close = excluded.weight_close,
+			value_open = excluded.value_open, value_high = excluded.value_high,
+			value_low = excluded.value_low, value_close = excluded.value_close,
+			target_weight = excluded.target_weight`,
+	)
+	if err != nil {
+		return fmt.Errorf("准备 K 线写入失败: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, candle := range candles {
+		if _, err := stmt.ExecContext(ctx,
+			candle.Symbol, candle.Ts,
+			candle.WeightOpen, candle.WeightHigh, candle.WeightLow, candle.WeightClose,
+			candle.ValueOpen, candle.ValueHigh, candle.ValueLow, candle.ValueClose,
+			candle.TargetWeight,
+		); err != nil {
+			return fmt.Errorf("写入 K 线失败: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交 K 线写入失败: %w", err)
+	}
+	return nil
+}
+
+// ListRecentAllocationCandles 返回指定 symbol 最近的 limit 根 1 秒 K 线, 按时间升序。
+func (s *Store) ListRecentAllocationCandles(ctx context.Context, symbol string, limit int) ([]AllocationCandle, error) {
+	if limit <= 0 {
+		return []AllocationCandle{}, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT ts,
+		        weight_open, weight_high, weight_low, weight_close,
+		        value_open, value_high, value_low, value_close,
+		        target_weight
+		 FROM allocation_candles
+		 WHERE symbol = ?
+		 ORDER BY ts DESC
+		 LIMIT ?`,
+		symbol, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("查询 K 线失败: %w", err)
+	}
+	defer rows.Close()
+
+	candles := make([]AllocationCandle, 0, limit)
+	for rows.Next() {
+		candle := AllocationCandle{Symbol: symbol}
+		if err := rows.Scan(
+			&candle.Ts,
+			&candle.WeightOpen, &candle.WeightHigh, &candle.WeightLow, &candle.WeightClose,
+			&candle.ValueOpen, &candle.ValueHigh, &candle.ValueLow, &candle.ValueClose,
+			&candle.TargetWeight,
+		); err != nil {
+			return nil, fmt.Errorf("读取 K 线失败: %w", err)
+		}
+		candles = append(candles, candle)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历 K 线失败: %w", err)
+	}
+
+	for i, j := 0, len(candles)-1; i < j; i, j = i+1, j-1 {
+		candles[i], candles[j] = candles[j], candles[i]
+	}
+	return candles, nil
+}
+
+// PruneAllocationCandles 删除早于 beforeTs 的 1 秒 K 线。
+func (s *Store) PruneAllocationCandles(ctx context.Context, beforeTs int64) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM allocation_candles WHERE ts < ?`, beforeTs); err != nil {
+		return fmt.Errorf("清理历史 K 线失败: %w", err)
+	}
+	return nil
 }

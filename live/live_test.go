@@ -1,6 +1,7 @@
 package live
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"binance-spot/spot"
+	"binance-spot/store"
 
 	"github.com/gorilla/websocket"
 )
@@ -43,6 +45,72 @@ func TestBuildSnapshot(t *testing.T) {
 	}
 	if math.Abs(snapshot.Rows[0].Deviation-wantDeviation) > 1e-9 {
 		t.Fatalf("BTC deviation = %v, want %v", snapshot.Rows[0].Deviation, wantDeviation)
+	}
+}
+
+type fakeCandleWriter struct {
+	upserted     []store.AllocationCandle
+	prunedBefore []int64
+}
+
+func (f *fakeCandleWriter) UpsertAllocationCandles(_ context.Context, candles []store.AllocationCandle) error {
+	f.upserted = append(f.upserted, candles...)
+	return nil
+}
+
+func (f *fakeCandleWriter) PruneAllocationCandles(_ context.Context, beforeTs int64) error {
+	f.prunedBefore = append(f.prunedBefore, beforeTs)
+	return nil
+}
+
+func TestRecordCandles(t *testing.T) {
+	s := New(nil, map[string]float64{"BTC": 60, "USDT": 40})
+	writer := &fakeCandleWriter{}
+	s.SetCandleWriter(writer)
+
+	snapshot := func(price, btcWeight, btcValue float64) *Snapshot {
+		return &Snapshot{
+			TotalValue: btcValue + 10,
+			Rows: []Row{
+				{Asset: "BTC", Symbol: "BTCUSDT", Price: price, CurrentWeight: btcWeight, CurrentValue: btcValue, TargetWeight: 60},
+				{Asset: "USDT", Symbol: "USDT", Price: 1, CurrentWeight: 100 - btcWeight, CurrentValue: 10, TargetWeight: 40},
+			},
+		}
+	}
+
+	t0 := time.Unix(1000, 0)
+	s.recordCandles(snapshot(100, 60, 100), t0)
+	s.recordCandles(snapshot(105, 62, 105), t0.Add(500*time.Millisecond))
+	if len(writer.upserted) != 0 {
+		t.Fatalf("upserted before second boundary = %#v, want none", writer.upserted)
+	}
+
+	s.recordCandles(snapshot(102, 61, 102), t0.Add(time.Second))
+	if len(writer.upserted) != 3 {
+		t.Fatalf("upserted = %d candles, want 3 (BTC, USDT, TOTAL)", len(writer.upserted))
+	}
+
+	bySymbol := make(map[string]store.AllocationCandle)
+	for _, candle := range writer.upserted {
+		bySymbol[candle.Symbol] = candle
+	}
+	btc, ok := bySymbol["BTCUSDT"]
+	if !ok {
+		t.Fatalf("missing BTCUSDT candle: %#v", writer.upserted)
+	}
+	if btc.Ts != 1000 || btc.WeightOpen != 60 || btc.WeightHigh != 62 || btc.WeightLow != 60 || btc.WeightClose != 62 ||
+		btc.ValueOpen != 100 || btc.ValueHigh != 105 || btc.ValueLow != 100 || btc.ValueClose != 105 || btc.TargetWeight != 60 {
+		t.Fatalf("BTC candle = %#v", btc)
+	}
+	total, ok := bySymbol[store.TotalAssetSymbol]
+	if !ok {
+		t.Fatalf("missing TOTAL candle: %#v", writer.upserted)
+	}
+	if total.Ts != 1000 || total.ValueOpen != 110 || total.ValueHigh != 115 || total.ValueLow != 110 || total.ValueClose != 115 {
+		t.Fatalf("TOTAL candle = %#v", total)
+	}
+	if len(writer.prunedBefore) != 1 {
+		t.Fatalf("prune calls = %v, want 1", writer.prunedBefore)
 	}
 }
 
@@ -121,24 +189,58 @@ func TestServeWSBroadcastsSharedSnapshot(t *testing.T) {
 	}
 }
 
-func TestStopStreamIfIdle(t *testing.T) {
-	s := New(nil, map[string]float64{"USDT": 100})
+type fakeBalanceReader struct {
+	balances map[string]spot.AssetBalance
+}
 
-	canceled := false
-	s.streamCancel = func() { canceled = true }
-	s.stopStreamIfIdle()
-	if !canceled {
-		t.Fatal("stream should be canceled when there are no clients")
+func (f *fakeBalanceReader) Balances(context.Context) (map[string]spot.AssetBalance, error) {
+	return f.balances, nil
+}
+
+func TestStreamStaysActiveWithoutClients(t *testing.T) {
+	s := New(&fakeBalanceReader{balances: map[string]spot.AssetBalance{"USDT": {Free: 100}}}, map[string]float64{"USDT": 100})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.Start(ctx)
+
+	s.clientsMu.Lock()
+	started := s.streamCancel != nil
+	clientCount := len(s.clients)
+	s.clientsMu.Unlock()
+	if !started {
+		t.Fatal("stream should start on Start even without any clients")
 	}
-	if s.streamCancel != nil {
-		t.Fatal("streamCancel should be cleared after stop")
+	if clientCount != 0 {
+		t.Fatalf("clients = %d, want 0", clientCount)
 	}
 
-	canceled = false
-	s.streamCancel = func() { canceled = true }
-	s.clients[&client{}] = struct{}{}
-	s.stopStreamIfIdle()
-	if canceled {
-		t.Fatal("stream should not be canceled while a client is connected")
+	server := httptest.NewServer(http.HandlerFunc(s.ServeWS))
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	s.clientsMu.Lock()
+	reused := s.streamCancel != nil && len(s.clients) == 1
+	s.clientsMu.Unlock()
+	if !reused {
+		t.Fatal("前端连接应复用已有的共享订阅")
+	}
+	conn.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.clientsMu.Lock()
+		n := len(s.clients)
+		stillRunning := s.streamCancel != nil
+		s.clientsMu.Unlock()
+		if n == 0 && stillRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("最后一个前端断开后订阅应保持运行")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
