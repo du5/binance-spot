@@ -20,7 +20,7 @@ type RebalanceReader interface {
 
 // CandleReader 是 K 线页需要的只读历史查询接口。
 type CandleReader interface {
-	ListRecentAllocationCandles(ctx context.Context, symbol string, limit int) ([]store.AllocationCandle, error)
+	ListAggregatedAllocationCandles(ctx context.Context, symbol string, intervalSec, limit int) ([]store.AllocationCandle, error)
 }
 
 // DataReader 是看板与 K 线页的只读数据源。

@@ -97,6 +97,13 @@ func TestAllocationCandles(t *testing.T) {
 	defer st.Close()
 
 	ctx := context.Background()
+	emptyTs, err := st.LatestAllocationCandleTs(ctx)
+	if err != nil {
+		t.Fatalf("LatestAllocationCandleTs empty: %v", err)
+	}
+	if emptyTs != 0 {
+		t.Fatalf("empty latest ts = %d, want 0", emptyTs)
+	}
 	makeCandle := func(symbol string, ts int64, weight, value float64) AllocationCandle {
 		return AllocationCandle{
 			Symbol: symbol, Ts: ts,
@@ -117,6 +124,14 @@ func TestAllocationCandles(t *testing.T) {
 		makeCandle("BTCUSDT", 100, 42, 420),
 	}); err != nil {
 		t.Fatalf("UpsertAllocationCandles overwrite: %v", err)
+	}
+
+	latestTs, err := st.LatestAllocationCandleTs(ctx)
+	if err != nil {
+		t.Fatalf("LatestAllocationCandleTs: %v", err)
+	}
+	if latestTs != 101 {
+		t.Fatalf("latest ts = %d, want 101", latestTs)
 	}
 
 	latest, err := st.ListRecentAllocationCandles(ctx, "BTCUSDT", 1)
@@ -149,14 +164,62 @@ func TestAllocationCandles(t *testing.T) {
 		t.Fatalf("total candles = %#v, want value 1000", total)
 	}
 
-	if err := st.PruneAllocationCandles(ctx, 101); err != nil {
-		t.Fatalf("PruneAllocationCandles: %v", err)
-	}
-	candles, err = st.ListRecentAllocationCandles(ctx, "BTCUSDT", 10)
+}
+
+func TestAggregateAllocationCandles(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "aggregate.db"))
 	if err != nil {
-		t.Fatalf("ListRecentAllocationCandles after prune: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
-	if len(candles) != 1 || candles[0].Ts != 101 {
-		t.Fatalf("candles after prune = %#v, want only ts 101", candles)
+	defer st.Close()
+
+	ctx := context.Background()
+	if err := st.UpsertAllocationCandles(ctx, []AllocationCandle{
+		{Symbol: "BTCUSDT", Ts: 60, WeightOpen: 40, WeightHigh: 41, WeightLow: 39, WeightClose: 40, ValueOpen: 400, ValueHigh: 410, ValueLow: 390, ValueClose: 400, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 61, WeightOpen: 40, WeightHigh: 43, WeightLow: 38, WeightClose: 42, ValueOpen: 400, ValueHigh: 430, ValueLow: 380, ValueClose: 420, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 180, WeightOpen: 42, WeightHigh: 45, WeightLow: 41, WeightClose: 44, ValueOpen: 420, ValueHigh: 450, ValueLow: 410, ValueClose: 440, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 181, WeightOpen: 44, WeightHigh: 46, WeightLow: 43, WeightClose: 45, ValueOpen: 440, ValueHigh: 460, ValueLow: 430, ValueClose: 450, TargetWeight: 36},
+		{Symbol: TotalAssetSymbol, Ts: 60, ValueOpen: 1000, ValueHigh: 1100, ValueLow: 900, ValueClose: 1050},
+		{Symbol: TotalAssetSymbol, Ts: 180, ValueOpen: 1050, ValueHigh: 1200, ValueLow: 1000, ValueClose: 1150},
+	}); err != nil {
+		t.Fatalf("UpsertAllocationCandles: %v", err)
+	}
+
+	candles, err := st.ListAggregatedAllocationCandles(ctx, "BTCUSDT", 60, 2)
+	if err != nil {
+		t.Fatalf("ListAggregatedAllocationCandles: %v", err)
+	}
+	if len(candles) != 2 {
+		t.Fatalf("candles = %#v, want 2", candles)
+	}
+	first, second := candles[0], candles[1]
+	if first.Ts != 60 || first.WeightOpen != 40 || first.WeightHigh != 43 || first.WeightLow != 38 || first.WeightClose != 42 ||
+		first.ValueOpen != 400 || first.ValueHigh != 430 || first.ValueLow != 380 || first.ValueClose != 420 || first.TargetWeight != 36 {
+		t.Fatalf("first candle = %#v", first)
+	}
+	if second.Ts != 180 || second.WeightOpen != 42 || second.WeightHigh != 46 || second.WeightLow != 41 || second.WeightClose != 45 ||
+		second.ValueOpen != 420 || second.ValueHigh != 460 || second.ValueLow != 410 || second.ValueClose != 450 {
+		t.Fatalf("second candle = %#v", second)
+	}
+
+	last, err := st.ListAggregatedAllocationCandles(ctx, "BTCUSDT", 60, 1)
+	if err != nil {
+		t.Fatalf("ListAggregatedAllocationCandles limit 1: %v", err)
+	}
+	if len(last) != 1 || last[0].Ts != 180 {
+		t.Fatalf("last = %#v, want only bucket 180", last)
+	}
+
+	total, err := st.ListAggregatedAllocationCandles(ctx, TotalAssetSymbol, 60, 2)
+	if err != nil {
+		t.Fatalf("ListAggregatedAllocationCandles total: %v", err)
+	}
+	if len(total) != 2 || total[0].ValueOpen != 1000 || total[0].ValueHigh != 1100 || total[1].ValueClose != 1150 {
+		t.Fatalf("total = %#v", total)
+	}
+
+	empty, err := st.ListAggregatedAllocationCandles(ctx, "NOPEUSDT", 60, 2)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty = %v, %v", empty, err)
 	}
 }

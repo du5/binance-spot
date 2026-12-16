@@ -145,11 +145,12 @@
   </div>
   <select id="asset" aria-label="选择资产"></select>
   <div class="seg" id="intervals">
-    <button type="button" data-sec="1">1秒</button>
-    <button type="button" data-sec="2">2秒</button>
-    <button type="button" data-sec="5">5秒</button>
-    <button type="button" data-sec="10">10秒</button>
-    <button type="button" data-sec="30">30秒</button>
+    <button type="button" data-interval="1s">1s</button>
+    <button type="button" data-interval="1m">1m</button>
+    <button type="button" data-interval="15m">15m</button>
+    <button type="button" data-interval="1h">1h</button>
+    <button type="button" data-interval="4h">4h</button>
+    <button type="button" data-interval="1d">1d</button>
   </div>
   <div class="spacer"></div>
   <div class="quote">
@@ -173,7 +174,7 @@
   <div><span>区间低</span><b id="ll">--</b></div>
   <div><span>目标</span><b id="target">--</b></div>
   <div><span>更新</span><b id="updated">--</b></div>
-  <div class="note">数据：后端每 500ms 将组合快照（各资产占比、持仓价值、组合总资产）聚合成 1 秒 K 线写入 SQLite（保留 24 小时），行情订阅常驻，无人访问时也持续记录；页面先加载历史，再通过 /ws 实时更新。</div>
+  <div class="note">数据：后端每 500ms 将组合快照（各资产占比、持仓价值、组合总资产）聚合成 1 秒 K 线写入 SQLite（永久保留），行情订阅常驻，无人访问时也持续记录；页面先加载历史，再通过 /ws 实时更新。</div>
 </footer>
 
 <script>
@@ -187,7 +188,15 @@
   var CROSS = "rgba(255,255,255,0.35)";
   var ACCENT = "#f0b90b";
   var VISIBLE_CANDLES = 90;
-  var INTERVALS = [1, 2, 5, 10, 30];
+  var INTERVALS = ["1s", "1m", "15m", "1h", "4h", "1d"];
+  var INTERVAL_MS = {
+    "1s": 1000,
+    "1m": 60 * 1000,
+    "15m": 15 * 60 * 1000,
+    "1h": 60 * 60 * 1000,
+    "4h": 4 * 60 * 60 * 1000,
+    "1d": 24 * 60 * 60 * 1000
+  };
   var METRICS = ["total", "weight", "value"];
   var FONT = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
 
@@ -205,7 +214,7 @@
     assets: [],
     asset: null,
     metric: "total",
-    intervalSec: 1,
+    interval: "1m",
     candles: [],
     targetWeight: 0,
     historyKey: null,
@@ -222,8 +231,8 @@
   try {
     var savedMetric = localStorage.getItem("kline_metric");
     if (METRICS.indexOf(savedMetric) >= 0) state.metric = savedMetric;
-    var savedInterval = Number(localStorage.getItem("kline_interval"));
-    if (INTERVALS.indexOf(savedInterval) >= 0) state.intervalSec = savedInterval;
+    var savedInterval = localStorage.getItem("kline_interval");
+    if (INTERVALS.indexOf(savedInterval) >= 0) state.interval = savedInterval;
   } catch (e) {}
 
   var urlParams = new URLSearchParams(location.search);
@@ -260,6 +269,28 @@
     return hh + ":" + mm + ":" + String(d.getSeconds()).padStart(2, "0");
   }
 
+  function intervalMs() {
+    return INTERVAL_MS[state.interval] || INTERVAL_MS["1m"];
+  }
+
+  function fmtAxisTime(ts) {
+    var d = new Date(ts);
+    var md = String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    if (state.interval === "1d") return md;
+    var hm = fmtTime(ts, state.interval === "1s");
+    if (state.interval === "1h" || state.interval === "4h") return md + " " + hm;
+    return hm;
+  }
+
+  function fmtCandleTime(ts) {
+    var d = new Date(ts);
+    var date = d.getFullYear() + "-" +
+      String(d.getMonth() + 1).padStart(2, "0") + "-" +
+      String(d.getDate()).padStart(2, "0");
+    if (state.interval === "1d") return date;
+    return date + " " + fmtTime(ts, state.interval === "1s");
+  }
+
   function metricTitle() {
     if (state.metric === "total") return "组合总资产 (USDT)";
     var asset = state.asset || "--";
@@ -287,7 +318,7 @@
   }
 
   function historyKey() {
-    return state.metric + "|" + (state.metric === "total" ? "" : (state.asset || "")) + "|" + state.intervalSec;
+    return state.metric + "|" + (state.metric === "total" ? "" : (state.asset || "")) + "|" + state.interval;
   }
 
   function connect() {
@@ -437,7 +468,7 @@
     if (!readyForHistory()) return;
 
     var metric = state.metric;
-    var interval = state.intervalSec;
+    var interval = state.interval;
     var symbol = "";
     if (metric !== "total") {
       symbol = state.symbols.get(state.asset) || "";
@@ -452,7 +483,7 @@
     render();
 
     var url = "/api/kline?metric=" + encodeURIComponent(metric) +
-      "&interval=" + interval +
+      "&interval=" + encodeURIComponent(interval) +
       "&limit=" + VISIBLE_CANDLES;
     if (metric !== "total") {
       url += "&symbol=" + encodeURIComponent(symbol);
@@ -495,8 +526,8 @@
 
   function applyLiveValue(value, nowMs) {
     if (state.loadingHistory) return;
-    var intervalMs = state.intervalSec * 1000;
-    var bucket = Math.floor(nowMs / intervalMs) * intervalMs;
+    var span = intervalMs();
+    var bucket = Math.floor(nowMs / span) * span;
     var candles = state.candles;
     var last = candles.length ? candles[candles.length - 1] : null;
 
@@ -534,7 +565,7 @@
   function syncIntervalButtons() {
     var buttons = intervalBox.querySelectorAll("button");
     for (var i = 0; i < buttons.length; i++) {
-      buttons[i].classList.toggle("active", Number(buttons[i].getAttribute("data-sec")) === state.intervalSec);
+      buttons[i].classList.toggle("active", buttons[i].getAttribute("data-interval") === state.interval);
     }
   }
 
@@ -567,29 +598,29 @@
   });
 
   intervalBox.addEventListener("click", function (event) {
-    var button = event.target.closest("button[data-sec]");
+    var button = event.target.closest("button[data-interval]");
     if (!button) return;
-    var sec = Number(button.getAttribute("data-sec"));
-    if (INTERVALS.indexOf(sec) < 0) return;
-    state.intervalSec = sec;
+    var interval = button.getAttribute("data-interval");
+    if (INTERVALS.indexOf(interval) < 0) return;
+    state.interval = interval;
     syncIntervalButtons();
-    try { localStorage.setItem("kline_interval", String(sec)); } catch (e) {}
+    try { localStorage.setItem("kline_interval", interval); } catch (e) {}
     resetHistory();
     loadHistory();
     render();
   });
 
   function chartView(candles) {
-    var intervalMs = state.intervalSec * 1000;
-    var view = { candles: [], anchor: 0, intervalMs: intervalMs };
+    var span = intervalMs();
+    var view = { candles: [], anchor: 0, intervalMs: span };
     if (!candles.length) {
-      view.anchor = Math.floor(Date.now() / intervalMs) * intervalMs;
+      view.anchor = Math.floor(Date.now() / span) * span;
       return view;
     }
     var lastT = candles[candles.length - 1].t;
-    var nowBucket = Math.floor(Date.now() / intervalMs) * intervalMs;
+    var nowBucket = Math.floor(Date.now() / span) * span;
     var anchor = state.connected ? Math.max(lastT, nowBucket) : lastT;
-    var windowStart = anchor - (VISIBLE_CANDLES - 1) * intervalMs;
+    var windowStart = anchor - (VISIBLE_CANDLES - 1) * span;
     var visible = [];
     for (var i = 0; i < candles.length; i++) {
       if (candles[i].t >= windowStart && candles[i].t <= anchor) visible.push(candles[i]);
@@ -797,7 +828,7 @@
       ctx.stroke();
       var labelTime = anchor - li * intervalMs;
       ctx.fillStyle = AXIS_TEXT;
-      ctx.fillText(fmtTime(labelTime, state.intervalSec < 10), lx, plotBottom + 6);
+      ctx.fillText(fmtAxisTime(labelTime), lx, plotBottom + 6);
     }
 
     // 目标占比参考线
@@ -887,7 +918,7 @@
         var hovered = byBucket.get(bucketMs);
         if (hovered) {
           var lines = [
-            fmtTime(hovered.t, true),
+            fmtCandleTime(hovered.t),
             "开 " + fmt(hovered.o),
             "高 " + fmt(hovered.h),
             "低 " + fmt(hovered.l),

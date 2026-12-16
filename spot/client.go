@@ -149,6 +149,7 @@ func resolveKeyTypeFor(secretKey, keyTypeEnv string) (string, error) {
 var readOnlyAllowedPaths = map[string]struct{}{
 	"/api/v3/account":           {},
 	"/api/v3/exchangeInfo":      {},
+	"/api/v3/klines":            {},
 	"/api/v3/ticker/bookTicker": {},
 	"/api/v3/time":              {},
 }

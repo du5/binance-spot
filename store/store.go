@@ -452,10 +452,73 @@ func (s *Store) ListRecentAllocationCandles(ctx context.Context, symbol string, 
 	return candles, nil
 }
 
-// PruneAllocationCandles 删除早于 beforeTs 的 1 秒 K 线。
-func (s *Store) PruneAllocationCandles(ctx context.Context, beforeTs int64) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM allocation_candles WHERE ts < ?`, beforeTs); err != nil {
-		return fmt.Errorf("清理历史 K 线失败: %w", err)
+// ListAggregatedAllocationCandles 按 intervalSec 秒桶聚合指定 symbol 最近的 limit 根 K 线, 按时间升序返回。
+// 每根 K 线的 open 取桶内最早一秒的 open, close 取最晚一秒的 close, high/low 取桶内极值。
+func (s *Store) ListAggregatedAllocationCandles(ctx context.Context, symbol string, intervalSec, limit int) ([]AllocationCandle, error) {
+	if intervalSec <= 0 {
+		return nil, fmt.Errorf("无效的 K 线周期: %d", intervalSec)
 	}
-	return nil
+	if limit <= 0 {
+		return []AllocationCandle{}, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		WITH grouped AS (
+			SELECT (ts / ?) * ? AS bucket,
+			       MIN(ts) AS first_ts,
+			       MAX(ts) AS last_ts,
+			       MAX(weight_high) AS weight_high,
+			       MIN(weight_low) AS weight_low,
+			       MAX(value_high) AS value_high,
+			       MIN(value_low) AS value_low
+			FROM allocation_candles
+			WHERE symbol = ?
+			GROUP BY bucket
+			ORDER BY bucket DESC
+			LIMIT ?
+		)
+		SELECT g.bucket,
+		       fo.weight_open, g.weight_high, g.weight_low, lc.weight_close,
+		       fo.value_open, g.value_high, g.value_low, lc.value_close,
+		       lc.target_weight
+		FROM grouped g
+		JOIN allocation_candles fo ON fo.symbol = ? AND fo.ts = g.first_ts
+		JOIN allocation_candles lc ON lc.symbol = ? AND lc.ts = g.last_ts
+		ORDER BY g.bucket ASC`,
+		intervalSec, intervalSec, symbol, limit, symbol, symbol,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("聚合查询 K 线失败: %w", err)
+	}
+	defer rows.Close()
+
+	candles := make([]AllocationCandle, 0, limit)
+	for rows.Next() {
+		candle := AllocationCandle{Symbol: symbol}
+		if err := rows.Scan(
+			&candle.Ts,
+			&candle.WeightOpen, &candle.WeightHigh, &candle.WeightLow, &candle.WeightClose,
+			&candle.ValueOpen, &candle.ValueHigh, &candle.ValueLow, &candle.ValueClose,
+			&candle.TargetWeight,
+		); err != nil {
+			return nil, fmt.Errorf("读取聚合 K 线失败: %w", err)
+		}
+		candles = append(candles, candle)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历聚合 K 线失败: %w", err)
+	}
+	return candles, nil
+}
+
+// LatestAllocationCandleTs 返回 allocation_candles 中最新的秒级时间戳, 无数据时返回 0。
+func (s *Store) LatestAllocationCandleTs(ctx context.Context) (int64, error) {
+	var ts sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(ts) FROM allocation_candles`).Scan(&ts); err != nil {
+		return 0, fmt.Errorf("查询最新 K 线时间失败: %w", err)
+	}
+	if !ts.Valid {
+		return 0, nil
+	}
+	return ts.Int64, nil
 }

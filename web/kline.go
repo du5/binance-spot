@@ -15,21 +15,22 @@ import (
 var klineHTML []byte
 
 const (
-	defaultKlineInterval = 1
+	defaultKlineInterval = "1m"
 	defaultKlineLimit    = 90
 	maxKlineLimit        = 500
-	maxKlineRawRows      = 20000
 	metricWeight         = "weight"
 	metricValue          = "value"
 	metricTotal          = "total"
 )
 
-var allowedKlineIntervals = map[int]struct{}{
-	1:  {},
-	2:  {},
-	5:  {},
-	10: {},
-	30: {},
+// allowedKlineIntervals 把 API 周期字符串映射为秒数。
+var allowedKlineIntervals = map[string]int{
+	"1s":  1,
+	"1m":  60,
+	"15m": 15 * 60,
+	"1h":  60 * 60,
+	"4h":  4 * 60 * 60,
+	"1d":  24 * 60 * 60,
 }
 
 type klineCandleJSON struct {
@@ -43,7 +44,7 @@ type klineCandleJSON struct {
 type klineResponse struct {
 	Metric       string            `json:"metric"`
 	Symbol       string            `json:"symbol,omitempty"`
-	Interval     int               `json:"interval"`
+	Interval     string            `json:"interval"`
 	TargetWeight float64           `json:"target_weight,omitempty"`
 	Candles      []klineCandleJSON `json:"candles"`
 }
@@ -76,18 +77,14 @@ func (s *Server) handleKlineAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	interval := defaultKlineInterval
-	if raw := strings.TrimSpace(r.URL.Query().Get("interval")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "interval 必须是整数"})
+	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("interval"))); raw != "" {
+		if _, ok := allowedKlineIntervals[raw]; !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "interval 仅支持 1s/1m/15m/1h/4h/1d"})
 			return
 		}
-		if _, ok := allowedKlineIntervals[parsed]; !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "interval 仅支持 1/2/5/10/30 秒"})
-			return
-		}
-		interval = parsed
+		interval = raw
 	}
+	intervalSec := allowedKlineIntervals[interval]
 
 	limit := defaultKlineLimit
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
@@ -101,18 +98,28 @@ func (s *Server) handleKlineAPI(w http.ResponseWriter, r *http.Request) {
 		limit = parsed
 	}
 
-	rawLimit := limit*interval + interval
-	if rawLimit > maxKlineRawRows {
-		rawLimit = maxKlineRawRows
-	}
-	rows, err := s.store.ListRecentAllocationCandles(r.Context(), querySymbol, rawLimit)
+	rows, err := s.store.ListAggregatedAllocationCandles(r.Context(), querySymbol, intervalSec, limit)
 	if err != nil {
 		log.Printf("查询 K 线失败: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "查询 K 线失败"})
 		return
 	}
 
-	candles, targetWeight := aggregateAllocationCandles(rows, interval, limit, metric)
+	candles := make([]klineCandleJSON, 0, len(rows))
+	targetWeight := 0.0
+	for _, row := range rows {
+		candle := klineCandleJSON{T: row.Ts * 1000}
+		if metric == metricWeight {
+			candle.O, candle.H, candle.L, candle.C = row.WeightOpen, row.WeightHigh, row.WeightLow, row.WeightClose
+			targetWeight = row.TargetWeight
+		} else {
+			candle.O, candle.H, candle.L, candle.C = row.ValueOpen, row.ValueHigh, row.ValueLow, row.ValueClose
+		}
+		candles = append(candles, candle)
+	}
+	if metric != metricWeight {
+		targetWeight = 0
+	}
 	writeJSON(w, http.StatusOK, klineResponse{
 		Metric:       metric,
 		Symbol:       symbol,
@@ -120,59 +127,6 @@ func (s *Server) handleKlineAPI(w http.ResponseWriter, r *http.Request) {
 		TargetWeight: targetWeight,
 		Candles:      candles,
 	})
-}
-
-// aggregateAllocationCandles 把按时间升序的 1 秒组合快照合并成 intervalSec 秒 K 线。
-func aggregateAllocationCandles(rows []store.AllocationCandle, intervalSec, limit int, metric string) ([]klineCandleJSON, float64) {
-	candles := make([]klineCandleJSON, 0)
-	if len(rows) == 0 {
-		return candles, 0
-	}
-
-	pick := func(row store.AllocationCandle) (o, h, l, c float64) {
-		switch metric {
-		case metricValue, metricTotal:
-			return row.ValueOpen, row.ValueHigh, row.ValueLow, row.ValueClose
-		default:
-			return row.WeightOpen, row.WeightHigh, row.WeightLow, row.WeightClose
-		}
-	}
-
-	intervalMs := int64(intervalSec) * 1000
-	var current klineCandleJSON
-	hasCurrent := false
-	targetWeight := 0.0
-	for _, row := range rows {
-		o, h, l, c := pick(row)
-		bucketMs := (row.Ts * 1000 / intervalMs) * intervalMs
-		targetWeight = row.TargetWeight
-		if !hasCurrent || current.T != bucketMs {
-			if hasCurrent {
-				candles = append(candles, current)
-			}
-			current = klineCandleJSON{T: bucketMs, O: o, H: h, L: l, C: c}
-			hasCurrent = true
-			continue
-		}
-		if h > current.H {
-			current.H = h
-		}
-		if l < current.L {
-			current.L = l
-		}
-		current.C = c
-	}
-	if hasCurrent {
-		candles = append(candles, current)
-	}
-
-	if len(candles) > limit {
-		candles = candles[len(candles)-limit:]
-	}
-	if metric != metricWeight {
-		targetWeight = 0
-	}
-	return candles, targetWeight
 }
 
 func (s *Server) handleKline(w http.ResponseWriter, r *http.Request) {

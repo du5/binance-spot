@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -49,8 +50,8 @@ func TestBuildSnapshot(t *testing.T) {
 }
 
 type fakeCandleWriter struct {
-	upserted     []store.AllocationCandle
-	prunedBefore []int64
+	upserted []store.AllocationCandle
+	latestTs int64
 }
 
 func (f *fakeCandleWriter) UpsertAllocationCandles(_ context.Context, candles []store.AllocationCandle) error {
@@ -58,9 +59,8 @@ func (f *fakeCandleWriter) UpsertAllocationCandles(_ context.Context, candles []
 	return nil
 }
 
-func (f *fakeCandleWriter) PruneAllocationCandles(_ context.Context, beforeTs int64) error {
-	f.prunedBefore = append(f.prunedBefore, beforeTs)
-	return nil
+func (f *fakeCandleWriter) LatestAllocationCandleTs(context.Context) (int64, error) {
+	return f.latestTs, nil
 }
 
 func TestRecordCandles(t *testing.T) {
@@ -109,8 +109,186 @@ func TestRecordCandles(t *testing.T) {
 	if total.Ts != 1000 || total.ValueOpen != 110 || total.ValueHigh != 115 || total.ValueLow != 110 || total.ValueClose != 115 {
 		t.Fatalf("TOTAL candle = %#v", total)
 	}
-	if len(writer.prunedBefore) != 1 {
-		t.Fatalf("prune calls = %v, want 1", writer.prunedBefore)
+}
+
+func TestRecordCandlesSkipsIncompleteQuotes(t *testing.T) {
+	s := New(nil, map[string]float64{"BTC": 60, "USDT": 40})
+	writer := &fakeCandleWriter{}
+	s.SetCandleWriter(writer)
+
+	incomplete := &Snapshot{
+		TotalValue: 10,
+		Rows: []Row{
+			{Asset: "BTC", Symbol: "BTCUSDT", Price: 0, CurrentWeight: 0, CurrentValue: 0, TargetWeight: 60},
+			{Asset: "USDT", Symbol: "USDT", Price: 1, CurrentWeight: 100, CurrentValue: 10, TargetWeight: 40},
+		},
+	}
+	complete := &Snapshot{
+		TotalValue: 110,
+		Rows: []Row{
+			{Asset: "BTC", Symbol: "BTCUSDT", Price: 100, CurrentWeight: 100.0 / 110 * 100, CurrentValue: 100, TargetWeight: 60},
+			{Asset: "USDT", Symbol: "USDT", Price: 1, CurrentWeight: 10.0 / 110 * 100, CurrentValue: 10, TargetWeight: 40},
+		},
+	}
+
+	t0 := time.Unix(2000, 0)
+	s.recordCandles(incomplete, t0)
+	s.recordCandles(complete, t0.Add(time.Second))
+	if len(writer.upserted) != 0 {
+		t.Fatalf("upserted before second boundary after complete sample = %#v, want none", writer.upserted)
+	}
+	s.recordCandles(complete, t0.Add(2*time.Second))
+	if len(writer.upserted) != 3 {
+		t.Fatalf("upserted = %d candles, want 3", len(writer.upserted))
+	}
+	for _, candle := range writer.upserted {
+		if candle.Ts != 2001 {
+			t.Fatalf("candle ts = %d, want 2001 (incomplete bucket 2000 should be skipped)", candle.Ts)
+		}
+	}
+	total := writer.upserted[len(writer.upserted)-1]
+	if total.Symbol != store.TotalAssetSymbol || total.ValueOpen != 110 {
+		t.Fatalf("total candle = %#v, want value 110", total)
+	}
+}
+
+type fakeQuoteReader struct {
+	fakeBalanceReader
+	quotes map[string]spot.PriceQuote
+}
+
+func (f *fakeQuoteReader) BookTickers(context.Context, []string) (map[string]spot.PriceQuote, error) {
+	return f.quotes, nil
+}
+
+func TestLoadInitialPrices(t *testing.T) {
+	reader := &fakeQuoteReader{
+		quotes: map[string]spot.PriceQuote{
+			"BTCUSDT": {Bid: 99, Ask: 101},
+			"ETHUSDT": {Bid: 1, Ask: 2},
+		},
+	}
+	s := New(reader, map[string]float64{"BTC": 50, "ETH": 50})
+	s.prices["ETHUSDT"] = priceState{bid: 10, ask: 11, updatedAt: time.Now()}
+
+	s.loadInitialPrices(context.Background(), []string{"BTCUSDT", "ETHUSDT"})
+
+	if got := s.prices["BTCUSDT"]; got.bid != 99 || got.ask != 101 {
+		t.Fatalf("BTCUSDT price = %#v, want bid 99 ask 101", got)
+	}
+	if got := s.prices["ETHUSDT"]; got.bid != 10 || got.ask != 11 {
+		t.Fatalf("ETHUSDT price = %#v, should not overwrite existing quote", got)
+	}
+}
+
+type fakeBackfillClient struct {
+	balances map[string]spot.AssetBalance
+	klines   map[string][]spot.PriceKline
+	requests []string
+}
+
+func (f *fakeBackfillClient) Balances(context.Context) (map[string]spot.AssetBalance, error) {
+	return f.balances, nil
+}
+
+func (f *fakeBackfillClient) BookTickers(context.Context, []string) (map[string]spot.PriceQuote, error) {
+	return map[string]spot.PriceQuote{}, nil
+}
+
+func (f *fakeBackfillClient) Klines(_ context.Context, symbol, interval string, startTime, endTime int64, limit int) ([]spot.PriceKline, error) {
+	f.requests = append(f.requests, symbol+"@"+interval)
+	result := make([]spot.PriceKline, 0, len(f.klines[symbol]))
+	for _, kline := range f.klines[symbol] {
+		if kline.OpenTime >= startTime && kline.OpenTime <= endTime {
+			result = append(result, kline)
+		}
+	}
+	return result, nil
+}
+
+func TestFillGapBackfillsAllocationCandles(t *testing.T) {
+	client := &fakeBackfillClient{
+		balances: map[string]spot.AssetBalance{
+			"BTC":  {Free: 1},
+			"USDT": {Free: 40},
+		},
+		klines: map[string][]spot.PriceKline{
+			"BTCUSDT": {
+				{OpenTime: 1001000, Open: 100, High: 110, Low: 90, Close: 105},
+				{OpenTime: 1002000, Open: 105, High: 106, Low: 104, Close: 106},
+			},
+		},
+	}
+	s := New(client, map[string]float64{"BTC": 60, "USDT": 40})
+	writer := &fakeCandleWriter{}
+	s.SetCandleWriter(writer)
+
+	written, err := s.fillGap(context.Background(), 1001, 1002)
+	if err != nil {
+		t.Fatalf("fillGap: %v", err)
+	}
+	if written != 6 || len(writer.upserted) != 6 {
+		t.Fatalf("written = %d, upserted = %d, want 6", written, len(writer.upserted))
+	}
+	if len(client.requests) != 1 || client.requests[0] != "BTCUSDT@1s" {
+		t.Fatalf("kline requests = %v, want [BTCUSDT@1s]", client.requests)
+	}
+
+	byKey := make(map[string]store.AllocationCandle)
+	for _, candle := range writer.upserted {
+		byKey[candle.Symbol+"@"+strconv.FormatInt(candle.Ts, 10)] = candle
+	}
+	btc, ok := byKey["BTCUSDT@1001"]
+	if !ok {
+		t.Fatalf("missing BTCUSDT@1001 in %#v", writer.upserted)
+	}
+	if btc.ValueOpen != 100 || btc.ValueHigh != 110 || btc.ValueLow != 90 || btc.ValueClose != 105 {
+		t.Fatalf("BTC value = %#v", btc)
+	}
+	wantWeightOpen := 100.0 / 140 * 100
+	wantWeightHigh := 110.0 / 150 * 100
+	wantWeightLow := 90.0 / 130 * 100
+	wantWeightClose := 105.0 / 145 * 100
+	if math.Abs(btc.WeightOpen-wantWeightOpen) > 1e-9 ||
+		math.Abs(btc.WeightHigh-wantWeightHigh) > 1e-9 ||
+		math.Abs(btc.WeightLow-wantWeightLow) > 1e-9 ||
+		math.Abs(btc.WeightClose-wantWeightClose) > 1e-9 ||
+		btc.TargetWeight != 60 {
+		t.Fatalf("BTC weight = %#v, want %.6f/%.6f/%.6f/%.6f target 60",
+			btc, wantWeightOpen, wantWeightHigh, wantWeightLow, wantWeightClose)
+	}
+	total, ok := byKey["__TOTAL__@1001"]
+	if !ok {
+		t.Fatalf("missing TOTAL@1001 in %#v", writer.upserted)
+	}
+	if total.ValueOpen != 140 || total.ValueHigh != 150 || total.ValueLow != 130 || total.ValueClose != 145 {
+		t.Fatalf("TOTAL@1001 = %#v", total)
+	}
+	total1002, ok := byKey["__TOTAL__@1002"]
+	if !ok || total1002.ValueClose != 146 || total1002.ValueOpen != 145 {
+		t.Fatalf("TOTAL@1002 = %#v, ok=%v", total1002, ok)
+	}
+	usdt, ok := byKey["USDT@1001"]
+	if !ok || usdt.ValueOpen != 40 || usdt.TargetWeight != 40 {
+		t.Fatalf("USDT@1001 = %#v, ok=%v", usdt, ok)
+	}
+}
+
+func TestBuildGapCandlesSkipsMissingQuotes(t *testing.T) {
+	assets := []backfillAsset{{asset: "BTC", symbol: "BTCUSDT", quantity: 1, targetWeight: 100}}
+	klines := map[string]map[int64]spot.PriceKline{
+		"BTCUSDT": {
+			1001: {OpenTime: 1001000, Open: 100, High: 101, Low: 99, Close: 100},
+		},
+	}
+	candles := buildGapCandles(assets, klines, 1001, 1002)
+	if len(candles) != 2 {
+		t.Fatalf("candles = %d, want 2 (only ts 1001)", len(candles))
+	}
+	for _, candle := range candles {
+		if candle.Ts != 1001 {
+			t.Fatalf("candle ts = %d, want 1001", candle.Ts)
+		}
 	}
 }
 

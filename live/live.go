@@ -27,10 +27,6 @@ const (
 	writeTimeout           = 5 * time.Second
 	clientSendBuffer       = 8
 	quoteAsset             = "USDT"
-	// klineRetention 是 1 秒 K 线的保留时长, 超出的在刷新时清理。
-	klineRetention = 24 * time.Hour
-	// klinePruneInterval 是清理历史 K 线的最小间隔。
-	klinePruneInterval = 10 * time.Minute
 )
 
 // Row 是资产配置表的一行。
@@ -88,10 +84,15 @@ type BalanceReader interface {
 	Balances(ctx context.Context) (map[string]spot.AssetBalance, error)
 }
 
+// QuoteReader 是可选只读接口; 用于在 WSS 首帧到达前通过 REST 补齐所有交易对的初始盘口。
+type QuoteReader interface {
+	BookTickers(ctx context.Context, symbols []string) (map[string]spot.PriceQuote, error)
+}
+
 // CandleWriter 是实时组合快照写入 1 秒 K 线的存储接口。
 type CandleWriter interface {
 	UpsertAllocationCandles(ctx context.Context, candles []store.AllocationCandle) error
-	PruneAllocationCandles(ctx context.Context, beforeTs int64) error
+	LatestAllocationCandleTs(ctx context.Context) (int64, error)
 }
 
 type candleAccum struct {
@@ -172,7 +173,6 @@ type Service struct {
 	candleMu     sync.Mutex
 	candleWriter CandleWriter
 	candles      map[string]*candleAccum
-	lastPrune    time.Time
 
 	upgrader websocket.Upgrader
 }
@@ -262,9 +262,10 @@ func (s *Service) ensureStreamLocked() {
 	}
 	streamCtx, cancel := context.WithCancel(baseCtx)
 	s.streamCancel = cancel
+	lastCandleTs := s.latestCandleTs()
 
 	log.Printf("启动币安行情订阅并开始采集资产 K 线")
-	go s.runPriceStream(streamCtx, s.cryptoPriceSymbols())
+	go s.runPriceStream(streamCtx, s.cryptoPriceSymbols(), lastCandleTs)
 	go s.runBalanceLoop(streamCtx)
 	go s.runBroadcastLoop(streamCtx)
 }
@@ -301,10 +302,12 @@ func (s *Service) cryptoPriceSymbols() []string {
 	return symbols
 }
 
-func (s *Service) runPriceStream(ctx context.Context, symbols []string) {
+func (s *Service) runPriceStream(ctx context.Context, symbols []string, lastCandleTs int64) {
 	if len(symbols) == 0 {
+		go s.backfillGap(ctx, lastCandleTs)
 		return
 	}
+	restStarted := false
 	for {
 		if ctx.Err() != nil {
 			return
@@ -322,6 +325,12 @@ func (s *Service) runPriceStream(ctx context.Context, symbols []string) {
 			}
 		}
 		log.Printf("已订阅币安 bookTicker: %d 个交易对", len(symbols))
+		if !restStarted {
+			restStarted = true
+			// 先建立 WS 订阅, 再通过 REST 补齐初始盘口并回填停机期间的 K 线空档。
+			go s.loadInitialPrices(ctx, symbols)
+			go s.backfillGap(ctx, lastCandleTs)
+		}
 
 		select {
 		case <-ctx.Done():
@@ -336,6 +345,35 @@ func (s *Service) runPriceStream(ctx context.Context, symbols []string) {
 			}
 		}
 	}
+}
+
+// loadInitialPrices 在 WSS 首帧到达前用 REST 盘口补齐初始价格, 避免低活跃交易对长时间无报价。
+func (s *Service) loadInitialPrices(ctx context.Context, symbols []string) {
+	reader, ok := s.client.(QuoteReader)
+	if !ok {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	quotes, err := reader.BookTickers(reqCtx, symbols)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("获取初始盘口失败, 等待 WebSocket 行情补齐: %v", err)
+		}
+		return
+	}
+	now := time.Now().UTC()
+	s.mu.Lock()
+	for symbol, quote := range quotes {
+		if quote.Bid <= 0 || quote.Ask <= 0 {
+			continue
+		}
+		if current, exists := s.prices[symbol]; exists && current.bid > 0 && current.ask > 0 {
+			continue
+		}
+		s.prices[symbol] = priceState{bid: quote.Bid, ask: quote.Ask, updatedAt: now}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) handleTicker(event *binance.WsBookTickerEvent) {
@@ -422,8 +460,14 @@ func (s *Service) publish() *Snapshot {
 // recordCandles 把每 500ms 的组合快照聚合成 1 秒 K 线, 跨秒时写入已完成的蜡烛。
 // 普通资产记录占比与持仓价值 OHLC, 另用 TotalAssetSymbol 记录组合总资产价值 OHLC。
 func (s *Service) recordCandles(snapshot *Snapshot, now time.Time) {
-	if snapshot == nil {
+	if snapshot == nil || len(snapshot.Rows) == 0 {
 		return
+	}
+	// 任一资产缺少报价时整轮跳过, 否则总资产会偏低且所有资产占比都会被错误放大。
+	for _, row := range snapshot.Rows {
+		if row.Symbol == "" || row.Price <= 0 {
+			return
+		}
 	}
 
 	bucket := now.Unix()
@@ -454,31 +498,19 @@ func (s *Service) recordCandles(snapshot *Snapshot, now time.Time) {
 	}
 
 	for _, row := range snapshot.Rows {
-		if row.Symbol == "" || row.Price <= 0 {
-			continue // 没有可用报价时不记录, 避免产生错误的零值 K 线
-		}
 		update(row.Symbol, row.CurrentWeight, row.CurrentValue, row.TargetWeight)
 	}
 	if snapshot.TotalValue > 0 {
 		update(store.TotalAssetSymbol, 0, snapshot.TotalValue, 0)
 	}
 
-	shouldPrune := s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= klinePruneInterval
-	if shouldPrune {
-		s.lastPrune = now
-	}
 	s.candleMu.Unlock()
 
-	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if len(completed) > 0 {
+		writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		if err := writer.UpsertAllocationCandles(writeCtx, completed); err != nil {
 			log.Printf("写入 K 线数据失败: %v", err)
-		}
-	}
-	if shouldPrune {
-		if err := writer.PruneAllocationCandles(writeCtx, now.Add(-klineRetention).Unix()); err != nil {
-			log.Printf("清理历史 K 线失败: %v", err)
 		}
 	}
 }

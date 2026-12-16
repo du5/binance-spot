@@ -110,8 +110,10 @@ func TestKlinePage(t *testing.T) {
 		t.Fatalf("status = %d, want 200", recorder.Code)
 	}
 	body := recorder.Body.String()
-	if !strings.Contains(body, "资产 K 线") || !strings.Contains(body, "/ws") {
-		t.Fatal("kline page does not look right")
+	for _, want := range []string{"资产 K 线", "/ws", `data-interval="1s"`, `data-interval="1m"`, `data-interval="15m"`, `data-interval="1h"`, `data-interval="4h"`, `data-interval="1d"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("kline page missing %q", want)
+		}
 	}
 
 	recorder = httptest.NewRecorder()
@@ -126,19 +128,19 @@ func TestKlineAPI(t *testing.T) {
 	server, st := newTestServer(t)
 	ctx := context.Background()
 	if err := st.UpsertAllocationCandles(ctx, []store.AllocationCandle{
-		{Symbol: "BTCUSDT", Ts: 100, WeightOpen: 40, WeightHigh: 41, WeightLow: 39, WeightClose: 40, ValueOpen: 400, ValueHigh: 410, ValueLow: 390, ValueClose: 400, TargetWeight: 36},
-		{Symbol: "BTCUSDT", Ts: 101, WeightOpen: 40, WeightHigh: 43, WeightLow: 38, WeightClose: 42, ValueOpen: 400, ValueHigh: 430, ValueLow: 380, ValueClose: 420, TargetWeight: 36},
-		{Symbol: "BTCUSDT", Ts: 104, WeightOpen: 42, WeightHigh: 45, WeightLow: 41, WeightClose: 44, ValueOpen: 420, ValueHigh: 450, ValueLow: 410, ValueClose: 440, TargetWeight: 36},
-		{Symbol: "BTCUSDT", Ts: 105, WeightOpen: 44, WeightHigh: 46, WeightLow: 43, WeightClose: 45, ValueOpen: 440, ValueHigh: 460, ValueLow: 430, ValueClose: 450, TargetWeight: 36},
-		{Symbol: store.TotalAssetSymbol, Ts: 100, ValueOpen: 1000, ValueHigh: 1100, ValueLow: 900, ValueClose: 1050},
-		{Symbol: store.TotalAssetSymbol, Ts: 105, ValueOpen: 1050, ValueHigh: 1200, ValueLow: 1000, ValueClose: 1150},
+		{Symbol: "BTCUSDT", Ts: 60, WeightOpen: 40, WeightHigh: 41, WeightLow: 39, WeightClose: 40, ValueOpen: 400, ValueHigh: 410, ValueLow: 390, ValueClose: 400, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 61, WeightOpen: 40, WeightHigh: 43, WeightLow: 38, WeightClose: 42, ValueOpen: 400, ValueHigh: 430, ValueLow: 380, ValueClose: 420, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 180, WeightOpen: 42, WeightHigh: 45, WeightLow: 41, WeightClose: 44, ValueOpen: 420, ValueHigh: 450, ValueLow: 410, ValueClose: 440, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 181, WeightOpen: 44, WeightHigh: 46, WeightLow: 43, WeightClose: 45, ValueOpen: 440, ValueHigh: 460, ValueLow: 430, ValueClose: 450, TargetWeight: 36},
+		{Symbol: store.TotalAssetSymbol, Ts: 60, ValueOpen: 1000, ValueHigh: 1100, ValueLow: 900, ValueClose: 1050},
+		{Symbol: store.TotalAssetSymbol, Ts: 180, ValueOpen: 1050, ValueHigh: 1200, ValueLow: 1000, ValueClose: 1150},
 	}); err != nil {
 		t.Fatalf("UpsertAllocationCandles: %v", err)
 	}
 
-	// 资产占比: 5 秒聚合, 最后 2 根
+	// 资产占比: 1 分钟聚合, 最后 2 根 (60-61s 合并为 60000, 180-181s 合并为 180000)
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/api/kline?metric=weight&symbol=BTCUSDT&interval=5&limit=2", nil)
+	request := httptest.NewRequest(http.MethodGet, "/api/kline?metric=weight&symbol=BTCUSDT&interval=1m&limit=2", nil)
 	server.Handler().ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("weight status = %d, want 200", recorder.Code)
@@ -147,21 +149,36 @@ func TestKlineAPI(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &weightResp); err != nil {
 		t.Fatalf("decode weight response: %v", err)
 	}
-	if weightResp.Metric != "weight" || weightResp.Symbol != "BTCUSDT" || weightResp.Interval != 5 || weightResp.TargetWeight != 36 || len(weightResp.Candles) != 2 {
+	if weightResp.Metric != "weight" || weightResp.Symbol != "BTCUSDT" || weightResp.Interval != "1m" || weightResp.TargetWeight != 36 || len(weightResp.Candles) != 2 {
 		t.Fatalf("weight response = %#v", weightResp)
 	}
 	first := weightResp.Candles[0]
-	if first.T != 100000 || first.O != 40 || first.H != 45 || first.L != 38 || first.C != 44 {
+	if first.T != 60000 || first.O != 40 || first.H != 43 || first.L != 38 || first.C != 42 {
 		t.Fatalf("first weight candle = %#v", first)
 	}
 	second := weightResp.Candles[1]
-	if second.T != 105000 || second.O != 44 || second.H != 46 || second.L != 43 || second.C != 45 {
+	if second.T != 180000 || second.O != 42 || second.H != 46 || second.L != 41 || second.C != 45 {
 		t.Fatalf("second weight candle = %#v", second)
+	}
+
+	// 默认周期为 1m
+	recorder = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodGet, "/api/kline?metric=weight&symbol=BTCUSDT&limit=1", nil)
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("default interval status = %d, want 200", recorder.Code)
+	}
+	var defaultResp klineResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &defaultResp); err != nil {
+		t.Fatalf("decode default interval response: %v", err)
+	}
+	if defaultResp.Interval != "1m" || len(defaultResp.Candles) != 1 || defaultResp.Candles[0].T != 180000 {
+		t.Fatalf("default interval response = %#v", defaultResp)
 	}
 
 	// 持仓价值: 最后 1 根
 	recorder = httptest.NewRecorder()
-	request = httptest.NewRequest(http.MethodGet, "/api/kline?metric=value&symbol=BTCUSDT&interval=5&limit=1", nil)
+	request = httptest.NewRequest(http.MethodGet, "/api/kline?metric=value&symbol=BTCUSDT&interval=1m&limit=1", nil)
 	server.Handler().ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("value status = %d, want 200", recorder.Code)
@@ -174,13 +191,13 @@ func TestKlineAPI(t *testing.T) {
 		t.Fatalf("value response = %#v", valueResp)
 	}
 	valueCandle := valueResp.Candles[0]
-	if valueCandle.T != 105000 || valueCandle.O != 440 || valueCandle.H != 460 || valueCandle.L != 430 || valueCandle.C != 450 {
+	if valueCandle.T != 180000 || valueCandle.O != 420 || valueCandle.H != 460 || valueCandle.L != 410 || valueCandle.C != 450 {
 		t.Fatalf("value candle = %#v", valueCandle)
 	}
 
 	// 组合总资产: 不需要 symbol
 	recorder = httptest.NewRecorder()
-	request = httptest.NewRequest(http.MethodGet, "/api/kline?metric=total&interval=5&limit=2", nil)
+	request = httptest.NewRequest(http.MethodGet, "/api/kline?metric=total&interval=1m&limit=2", nil)
 	server.Handler().ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("total status = %d, want 200", recorder.Code)
@@ -189,7 +206,7 @@ func TestKlineAPI(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &totalResp); err != nil {
 		t.Fatalf("decode total response: %v", err)
 	}
-	if totalResp.Metric != "total" || len(totalResp.Candles) != 2 {
+	if totalResp.Metric != "total" || totalResp.Interval != "1m" || len(totalResp.Candles) != 2 {
 		t.Fatalf("total response = %#v", totalResp)
 	}
 	if totalResp.Candles[0].O != 1000 || totalResp.Candles[0].H != 1100 || totalResp.Candles[0].L != 900 || totalResp.Candles[0].C != 1050 {
@@ -199,10 +216,21 @@ func TestKlineAPI(t *testing.T) {
 		t.Fatalf("total second = %#v", totalResp.Candles[1])
 	}
 
+	// 其余支持的周期
+	for _, interval := range []string{"1s", "15m", "1h", "4h", "1d"} {
+		recorder = httptest.NewRecorder()
+		request = httptest.NewRequest(http.MethodGet, "/api/kline?metric=total&interval="+interval+"&limit=1", nil)
+		server.Handler().ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("interval=%s status = %d, want 200", interval, recorder.Code)
+		}
+	}
+
 	// 校验错误参数
 	for _, path := range []string{
-		"/api/kline?metric=weight&interval=3&symbol=BTCUSDT",
-		"/api/kline?metric=weight&interval=5",
+		"/api/kline?metric=weight&interval=5&symbol=BTCUSDT",
+		"/api/kline?metric=weight&interval=30s&symbol=BTCUSDT",
+		"/api/kline?metric=weight&interval=1m",
 		"/api/kline?metric=unknown&symbol=BTCUSDT",
 	} {
 		recorder = httptest.NewRecorder()
