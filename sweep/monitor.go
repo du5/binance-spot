@@ -227,10 +227,30 @@ func subscribeAndMonitor(ctx context.Context, rpcURL string, tokenABI, routerABI
 			if !ok {
 				return fmt.Errorf("newHeads 区块通道已关闭")
 			}
+			// 处理期间可能积压了多个新块, 直接跳到最新的一个, 避免越落越后。
+			header = drainLatestHeader(headers, header)
 			if !shouldProcessHeader(header, lastNumber, lastHash) {
 				continue
 			}
 			lastNumber, lastHash = processHeader(ctx, client, header, tokenABI, routerABI, chainID, privateKey, monitors, tokens, collector, dryRun)
+		}
+	}
+}
+
+// drainLatestHeader 丢弃 channel 中积压的旧 header, 只保留最新的一个。
+func drainLatestHeader(headers <-chan *types.Header, first *types.Header) *types.Header {
+	latest := first
+	for {
+		select {
+		case header, ok := <-headers:
+			if !ok {
+				return latest
+			}
+			if header != nil {
+				latest = header
+			}
+		default:
+			return latest
 		}
 	}
 }
@@ -251,7 +271,7 @@ func processHeader(ctx context.Context, client *ethclient.Client, header *types.
 	blockHash := header.Hash()
 	checkCtx, cancel := context.WithTimeout(ctx, blockCheckTimeout)
 	defer cancel()
-	if err := checkBlock(checkCtx, client, blockNumber, tokenABI, routerABI, chainID, privateKey, monitors, tokens, collector, dryRun); err != nil {
+	if err := checkBlock(checkCtx, client, tokenABI, routerABI, chainID, privateKey, monitors, tokens, collector, dryRun); err != nil {
 		log.Printf("区块 %s 检查失败: %v", blockNumber, err)
 	}
 	return blockNumber, blockHash
@@ -274,7 +294,7 @@ func connect(ctx context.Context, rpcURL string) (*ethclient.Client, error) {
 	return client, nil
 }
 
-func checkBlock(ctx context.Context, client *ethclient.Client, blockNumber *big.Int, tokenABI, routerABI abi.ABI, chainID *big.Int, privateKey *ecdsa.PrivateKey, monitors []monitor, tokens []common.Address, collector common.Address, dryRun bool) error {
+func checkBlock(ctx context.Context, client *ethclient.Client, tokenABI, routerABI abi.ABI, chainID *big.Int, privateKey *ecdsa.PrivateKey, monitors []monitor, tokens []common.Address, collector common.Address, dryRun bool) error {
 	relayer := crypto.PubkeyToAddress(privateKey.PublicKey)
 	// 每个新区块取一次 pending nonce，块内本地递增，避免连续交易 nonce 冲突。
 	nonce, err := client.PendingNonceAt(ctx, relayer)
@@ -285,7 +305,7 @@ func checkBlock(ctx context.Context, client *ethclient.Client, blockNumber *big.
 	for index := range monitors {
 		item := &monitors[index]
 		resolvePendingBatches(ctx, client, item)
-		current, err := readBalances(ctx, client, tokenABI, item.address, tokens, blockNumber)
+		current, err := readBalances(ctx, client, tokenABI, item.address, tokens)
 		if err != nil {
 			log.Printf("读取 %s 余额失败: %v", item.address.Hex(), err)
 			if firstErr == nil {
@@ -321,7 +341,7 @@ func checkBlock(ctx context.Context, client *ethclient.Client, blockNumber *big.
 				delete(item.submittedTokens, token)
 				submittedBalance = nil
 			}
-			valueUSDT, err := quoteTokenValueUSDT(ctx, client, routerABI, token, balance, blockNumber)
+			valueUSDT, err := quoteTokenValueUSDT(ctx, client, routerABI, token, balance)
 			if err != nil {
 				// 不更新该 token 的快照，使没有报价或临时 RPC 失败的资产在下一轮继续尝试。
 				log.Printf("%s token=%s 查询 PancakeSwap V2 价格失败: %v", item.address.Hex(), token.Hex(), err)
@@ -457,7 +477,7 @@ func shouldSweepToken(balance, previousBalance, submittedBalance *big.Int, above
 
 // quoteTokenValueUSDT 使用 PancakeSwap V2 Router 对整个 token 余额报价。
 // 同时尝试直连 USDT 和经 WBNB 的路径，选择可用路径中的最高 USDT 输出。
-func quoteTokenValueUSDT(ctx context.Context, caller contractCaller, routerABI abi.ABI, token common.Address, balance, block *big.Int) (*big.Int, error) {
+func quoteTokenValueUSDT(ctx context.Context, caller contractCaller, routerABI abi.ABI, token common.Address, balance *big.Int) (*big.Int, error) {
 	if token == usdt {
 		return new(big.Int).Set(balance), nil
 	}
@@ -470,7 +490,7 @@ func quoteTokenValueUSDT(ctx context.Context, caller contractCaller, routerABI a
 	var best *big.Int
 	var routeErrors []string
 	for _, path := range paths {
-		amount, err := quotePancakeV2Path(ctx, caller, routerABI, balance, path, block)
+		amount, err := quotePancakeV2Path(ctx, caller, routerABI, balance, path)
 		if err != nil {
 			routeErrors = append(routeErrors, fmt.Sprintf("%s: %v", formatPath(path), err))
 			continue
@@ -485,12 +505,12 @@ func quoteTokenValueUSDT(ctx context.Context, caller contractCaller, routerABI a
 	return best, nil
 }
 
-func quotePancakeV2Path(ctx context.Context, caller contractCaller, routerABI abi.ABI, amountIn *big.Int, path []common.Address, block *big.Int) (*big.Int, error) {
+func quotePancakeV2Path(ctx context.Context, caller contractCaller, routerABI abi.ABI, amountIn *big.Int, path []common.Address) (*big.Int, error) {
 	data, err := routerABI.Pack("getAmountsOut", amountIn, path)
 	if err != nil {
 		return nil, fmt.Errorf("编码 getAmountsOut: %w", err)
 	}
-	result, err := caller.CallContract(ctx, ethereum.CallMsg{To: ptr(pancakeV2Router), Data: data}, block)
+	result, err := caller.CallContract(ctx, ethereum.CallMsg{To: ptr(pancakeV2Router), Data: data}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -572,8 +592,9 @@ func doSweep(ctx context.Context, chainID *big.Int, privateKey *ecdsa.PrivateKey
 	return tx, nil
 }
 
-func readBalances(ctx context.Context, client *ethclient.Client, tokenABI abi.ABI, address common.Address, tokens []common.Address, block *big.Int) (monitor, error) {
-	bnb, err := client.BalanceAt(ctx, address, block)
+// readBalances 读取最新区块状态(latest); 不依赖历史状态, 普通裁剪节点也可用。
+func readBalances(ctx context.Context, client *ethclient.Client, tokenABI abi.ABI, address common.Address, tokens []common.Address) (monitor, error) {
+	bnb, err := client.BalanceAt(ctx, address, nil)
 	if err != nil {
 		return monitor{}, err
 	}
@@ -583,7 +604,7 @@ func readBalances(ctx context.Context, client *ethclient.Client, tokenABI abi.AB
 		if err != nil {
 			return monitor{}, err
 		}
-		result, err := client.CallContract(ctx, ethereum.CallMsg{To: ptr(token), Data: data}, block)
+		result, err := client.CallContract(ctx, ethereum.CallMsg{To: ptr(token), Data: data}, nil)
 		if err != nil {
 			return monitor{}, fmt.Errorf("读取 token=%s 余额失败: %w", token.Hex(), err)
 		}

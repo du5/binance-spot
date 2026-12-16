@@ -45,6 +45,8 @@ nohup ./binance-spot >> bot.log 2>&1 &
 
 默认 RPC 是 `ws://192.168.1.165:8545`，必须启用 WebSocket 和 `eth_subscribe`。程序只接受 chain ID `56`，即 BSC 主网。订阅成功后会先检查一次当前最新区块，再由每个 `newHeads` 推送触发后续检查。行为说明：
 
+- 余额与 PancakeSwap 报价均按 `latest` 状态查询，不依赖历史状态，普通全节点（状态会被裁剪）即可运行。
+- 处理期间若 `newHeads` 积压，会丢弃旧 header 直接处理最新块，避免落后于链头。
 - 每个新区块取一次 relayer 的 pending nonce，块内本地递增，避免同一区块内多笔交易 nonce 冲突。
 - 交易发送失败时不更新余额快照，下一个新区块会自动重试。
 - 交易 gas price 为 0，需要 48club 等支持零 gas 交易的 RPC；普通 RPC 会拒绝这类交易。

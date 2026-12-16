@@ -154,9 +154,30 @@ func TestShouldProcessHeader(t *testing.T) {
 	}
 }
 
+func TestDrainLatestHeader(t *testing.T) {
+	headers := make(chan *types.Header, 4)
+	first := &types.Header{Number: big.NewInt(100)}
+	headers <- &types.Header{Number: big.NewInt(101)}
+	headers <- &types.Header{Number: big.NewInt(102)}
+	headers <- &types.Header{Number: big.NewInt(103)}
+
+	got := drainLatestHeader(headers, first)
+	if got.Number.Cmp(big.NewInt(103)) != 0 {
+		t.Fatalf("drained header = %s, want 103", got.Number)
+	}
+	if len(headers) != 0 {
+		t.Fatalf("channel still has %d headers", len(headers))
+	}
+
+	empty := make(chan *types.Header, 1)
+	if got := drainLatestHeader(empty, first); got.Number.Cmp(big.NewInt(100)) != 0 {
+		t.Fatalf("empty drain header = %s, want 100", got.Number)
+	}
+}
+
 func TestQuoteUSDTDoesNotCallRouter(t *testing.T) {
 	caller := &fakeCaller{}
-	value, err := quoteTokenValueUSDT(context.Background(), caller, testRouterABI(t), usdt, big.NewInt(123), nil)
+	value, err := quoteTokenValueUSDT(context.Background(), caller, testRouterABI(t), usdt, big.NewInt(123))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +193,7 @@ func TestQuoteUsesBestAvailablePancakeV2Path(t *testing.T) {
 		{data: packedAmounts(t, routerABI, 100, 20, 15)},
 	}}
 	token := common.HexToAddress("0x0000000000000000000000000000000000000001")
-	value, err := quoteTokenValueUSDT(context.Background(), caller, routerABI, token, big.NewInt(100), nil)
+	value, err := quoteTokenValueUSDT(context.Background(), caller, routerABI, token, big.NewInt(100))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +212,7 @@ func TestQuoteFallsBackWhenDirectPairIsMissing(t *testing.T) {
 		{data: packedAmounts(t, routerABI, 100, 20, 15)},
 	}}
 	token := common.HexToAddress("0x0000000000000000000000000000000000000001")
-	value, err := quoteTokenValueUSDT(context.Background(), caller, routerABI, token, big.NewInt(100), nil)
+	value, err := quoteTokenValueUSDT(context.Background(), caller, routerABI, token, big.NewInt(100))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +224,7 @@ func TestQuoteFallsBackWhenDirectPairIsMissing(t *testing.T) {
 func TestQuoteFailsWhenAllPathsFail(t *testing.T) {
 	caller := &fakeCaller{results: []callResult{{err: errors.New("direct")}, {err: errors.New("via WBNB")}}}
 	token := common.HexToAddress("0x0000000000000000000000000000000000000001")
-	_, err := quoteTokenValueUSDT(context.Background(), caller, testRouterABI(t), token, big.NewInt(100), nil)
+	_, err := quoteTokenValueUSDT(context.Background(), caller, testRouterABI(t), token, big.NewInt(100))
 	if err == nil {
 		t.Fatal("all paths failed, want error")
 	}
