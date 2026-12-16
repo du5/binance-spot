@@ -1,4 +1,4 @@
-package main
+package sweep
 
 import (
 	"context"
@@ -8,13 +8,9 @@ import (
 	"log"
 	"math/big"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
-
-	_ "github.com/joho/godotenv/autoload"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -63,67 +59,104 @@ type contractCaller interface {
 	CallContract(context.Context, ethereum.CallMsg, *big.Int) ([]byte, error)
 }
 
-func main() {
-	rpcURL := envOrDefault("SWEEP_RPC", defaultRPC)
+// ErrNotConfigured 表示没有配置 BSC sweep。
+var ErrNotConfigured = errors.New("BSC sweep 未配置")
+
+// Config 是 BSC sweep 监听配置。
+type Config struct {
+	RPCURL     string
+	Collector  common.Address
+	Addresses  []common.Address
+	Tokens     []common.Address
+	PrivateKey *ecdsa.PrivateKey
+	DryRun     bool
+}
+
+// LoadConfigFromEnv 从 SWEEP_* 环境变量加载配置。
+// SWEEP_ENABLED 为 false, 或未配置 SWEEP_ENABLED 且 SWEEP_ADDRESSES 为空时返回 ErrNotConfigured。
+func LoadConfigFromEnv() (*Config, error) {
+	enabled := strings.TrimSpace(os.Getenv("SWEEP_ADDRESSES")) != ""
+	if value := strings.TrimSpace(os.Getenv("SWEEP_ENABLED")); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return nil, fmt.Errorf("SWEEP_ENABLED 必须是 true/false: %w", err)
+		}
+		if !parsed {
+			return nil, ErrNotConfigured
+		}
+		enabled = true
+	}
+	if !enabled {
+		return nil, ErrNotConfigured
+	}
+
 	collectorFlag := envOrDefault("SWEEP_COLLECTOR", defaultCollector)
 	if !common.IsHexAddress(collectorFlag) {
-		log.Fatal("环境变量 SWEEP_COLLECTOR 不是有效的收款地址")
+		return nil, fmt.Errorf("环境变量 SWEEP_COLLECTOR 不是有效的收款地址")
 	}
-	collector := common.HexToAddress(collectorFlag)
 
 	addresses, err := parseAddresses("SWEEP_ADDRESSES", os.Getenv("SWEEP_ADDRESSES"))
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 	if len(addresses) == 0 {
-		log.Fatal("环境变量 SWEEP_ADDRESSES 未配置有效地址")
+		return nil, fmt.Errorf("环境变量 SWEEP_ADDRESSES 未配置有效地址")
 	}
 	tokens, err := parseAddresses("SWEEP_TOKENS", os.Getenv("SWEEP_TOKENS"))
 	if err != nil {
-		log.Fatal(err)
-	}
-	if len(tokens) == 0 {
-		log.Printf("SWEEP_TOKENS 未配置, 只监听 BNB")
+		return nil, err
 	}
 	privateKey, err := parsePrivateKey(os.Getenv("SWEEP_PRIVATE_KEY"))
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
 	dryRun := false
 	if value := strings.TrimSpace(os.Getenv("SWEEP_DRY_RUN")); value != "" {
 		dryRun, err = strconv.ParseBool(value)
 		if err != nil {
-			log.Fatalf("SWEEP_DRY_RUN 必须是 true/false: %v", err)
+			return nil, fmt.Errorf("SWEEP_DRY_RUN 必须是 true/false: %w", err)
 		}
 	}
 
-	relayer := crypto.PubkeyToAddress(privateKey.PublicKey)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	chainID := big.NewInt(bscChainID)
+	return &Config{
+		RPCURL:     envOrDefault("SWEEP_RPC", defaultRPC),
+		Collector:  common.HexToAddress(collectorFlag),
+		Addresses:  addresses,
+		Tokens:     tokens,
+		PrivateKey: privateKey,
+		DryRun:     dryRun,
+	}, nil
+}
+
+// Run 运行 BSC sweep 监听, 阻塞直到 ctx 被取消。
+func Run(ctx context.Context, cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("sweep 配置为空")
+	}
 
 	tokenABI, err := abi.JSON(strings.NewReader(`[{
 		"constant":true,"inputs":[{"name":"account","type":"address"}],
 		"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"type":"function"
 	}]`))
 	if err != nil {
-		log.Fatalf("解析 USDT ABI 失败: %v", err)
+		return fmt.Errorf("解析 USDT ABI 失败: %w", err)
 	}
 	routerABI, err := abi.JSON(strings.NewReader(`[{
 		"inputs":[{"internalType":"uint256","name":"amountIn","type":"uint256"},{"internalType":"address[]","name":"path","type":"address[]"}],
 		"name":"getAmountsOut","outputs":[{"internalType":"uint256[]","name":"amounts","type":"uint256[]"}],"stateMutability":"view","type":"function"
 	}]`))
 	if err != nil {
-		log.Fatalf("解析 PancakeSwap V2 Router ABI 失败: %v", err)
+		return fmt.Errorf("解析 PancakeSwap V2 Router ABI 失败: %w", err)
 	}
+
 	// 初始快照置零，首轮检查会自动 sweep 全部达到门槛的资产。
-	monitors := make([]monitor, 0, len(addresses))
-	for _, address := range addresses {
-		tokenBalances := make(map[common.Address]*big.Int, len(tokens))
-		tokenAbove := make(map[common.Address]bool, len(tokens))
-		submittedTokens := make(map[common.Address]*big.Int, len(tokens))
-		for _, token := range tokens {
+	monitors := make([]monitor, 0, len(cfg.Addresses))
+	for _, address := range cfg.Addresses {
+		tokenBalances := make(map[common.Address]*big.Int, len(cfg.Tokens))
+		tokenAbove := make(map[common.Address]bool, len(cfg.Tokens))
+		submittedTokens := make(map[common.Address]*big.Int, len(cfg.Tokens))
+		for _, token := range cfg.Tokens {
 			tokenBalances[token] = big.NewInt(0)
 			tokenAbove[token] = false
 		}
@@ -137,17 +170,24 @@ func main() {
 			forceIndividual: make(map[common.Address]bool),
 		})
 	}
-	fmt.Printf("开始订阅 BSC 新区块，rpc=%s relayer=%s collector=%s addresses=%d tokens=%d dry_run=%v\n", rpcURL, relayer.Hex(), collector.Hex(), len(monitors), len(tokens), dryRun)
+
+	relayer := crypto.PubkeyToAddress(cfg.PrivateKey.PublicKey)
+	chainID := big.NewInt(bscChainID)
+	if len(cfg.Tokens) == 0 {
+		log.Printf("SWEEP_TOKENS 未配置, 只监听 BNB")
+	}
+	log.Printf("BSC sweep 监听已启动: rpc=%s relayer=%s collector=%s addresses=%d tokens=%d dry_run=%v",
+		cfg.RPCURL, relayer.Hex(), cfg.Collector.Hex(), len(monitors), len(cfg.Tokens), cfg.DryRun)
 
 	for {
-		err := subscribeAndMonitor(ctx, rpcURL, tokenABI, routerABI, chainID, privateKey, monitors, tokens, collector, dryRun)
+		err := subscribeAndMonitor(ctx, cfg.RPCURL, tokenABI, routerABI, chainID, cfg.PrivateKey, monitors, cfg.Tokens, cfg.Collector, cfg.DryRun)
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		log.Printf("新区块订阅中断: %v；%s 后重连", err, reconnectDelay)
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-time.After(reconnectDelay):
 		}
 	}

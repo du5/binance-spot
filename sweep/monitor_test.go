@@ -1,4 +1,4 @@
-package main
+package sweep
 
 import (
 	"bytes"
@@ -221,6 +221,52 @@ func TestParseAddressesDeduplicates(t *testing.T) {
 
 	if _, err := parseAddresses("SWEEP_ADDRESSES", "not-an-address"); err == nil {
 		t.Fatal("invalid address should return an error")
+	}
+}
+
+func TestLoadConfigFromEnv(t *testing.T) {
+	t.Setenv("SWEEP_ENABLED", "")
+	t.Setenv("SWEEP_ADDRESSES", "")
+	t.Setenv("SWEEP_TOKENS", "")
+	t.Setenv("SWEEP_PRIVATE_KEY", "")
+	t.Setenv("SWEEP_RPC", "")
+	t.Setenv("SWEEP_COLLECTOR", "")
+	t.Setenv("SWEEP_DRY_RUN", "")
+
+	if _, err := LoadConfigFromEnv(); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("empty env error = %v, want ErrNotConfigured", err)
+	}
+
+	t.Setenv("SWEEP_ADDRESSES", "0x0000000000000000000000000000000000000001")
+	if _, err := LoadConfigFromEnv(); err == nil {
+		t.Fatal("missing private key should return an error")
+	}
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SWEEP_PRIVATE_KEY", "0x"+hex.EncodeToString(crypto.FromECDSA(key)))
+	t.Setenv("SWEEP_TOKENS", "0x00000000000000000000000000000000000000aa")
+	t.Setenv("SWEEP_DRY_RUN", "true")
+
+	cfg, err := LoadConfigFromEnv()
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv: %v", err)
+	}
+	if len(cfg.Addresses) != 1 || len(cfg.Tokens) != 1 || !cfg.DryRun {
+		t.Fatalf("cfg = %#v", cfg)
+	}
+	if cfg.RPCURL != defaultRPC {
+		t.Fatalf("RPCURL = %q, want %q", cfg.RPCURL, defaultRPC)
+	}
+	if cfg.Collector != common.HexToAddress(defaultCollector) {
+		t.Fatalf("Collector = %s, want %s", cfg.Collector.Hex(), defaultCollector)
+	}
+
+	t.Setenv("SWEEP_ENABLED", "false")
+	if _, err := LoadConfigFromEnv(); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("disabled error = %v, want ErrNotConfigured", err)
 	}
 }
 

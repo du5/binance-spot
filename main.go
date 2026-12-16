@@ -16,6 +16,7 @@ import (
 	"binance-spot/live"
 	"binance-spot/spot"
 	"binance-spot/store"
+	"binance-spot/sweep"
 	"binance-spot/web"
 
 	_ "github.com/joho/godotenv/autoload"
@@ -58,6 +59,19 @@ func main() {
 			log.Fatalf("再平衡失败: %v", err)
 		}
 		return
+	}
+
+	sweepCfg, err := sweep.LoadConfigFromEnv()
+	if errors.Is(err, sweep.ErrNotConfigured) {
+		log.Printf("BSC sweep 未配置, 跳过监听")
+	} else if err != nil {
+		log.Fatalf("BSC sweep 配置错误: %v", err)
+	} else {
+		go func() {
+			if err := sweep.Run(ctx, sweepCfg); err != nil && ctx.Err() == nil {
+				log.Printf("BSC sweep 监听退出: %v", err)
+			}
+		}()
 	}
 
 	readOnlyClient, err := spot.NewReadOnlySpotClient()

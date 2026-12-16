@@ -19,6 +19,7 @@
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
+| `SWEEP_ENABLED` | 否 | `false` 禁用；`true` 强制启用；留空时按 `SWEEP_ADDRESSES` 是否配置自动判断 |
 | `SWEEP_ADDRESSES` | 是 | 待监听地址，逗号/空白/换行分隔 |
 | `SWEEP_TOKENS` | 否 | 待监听 token 合约地址，逗号/空白/换行分隔；留空只 sweep BNB |
 | `SWEEP_PRIVATE_KEY` | 是 | relayer 私钥（hex，可带 `0x` 前缀），只用于签名，不会打印 |
@@ -26,20 +27,20 @@
 | `SWEEP_COLLECTOR` | 否 | 收款地址，默认 `0x211f9D2D87A235ec4cE11488E7885517BD02f721` |
 | `SWEEP_DRY_RUN` | 否 | `true` 时只打印，不发送交易；默认 `false` |
 
-`cmd/sweep/abi.json` 是合约 ABI 参考；`cmd/sweep/sweep.go` 是据此生成的 Go 合约绑定，交易通过 `NewMain`、`SweepBNB`、`SweepToken` 和 `SweepTokens` 发送。
+`sweep/binding.go` 是据此生成的 Go 合约绑定，交易通过 `NewMain`、`SweepBNB`、`SweepToken` 和 `SweepTokens` 发送。
 
-在项目根目录运行：
+该监听器已并入主程序（`sweep` 包），**不需要单独运行**：启动主程序时，只要 `.env` 中配置了 `SWEEP_ADDRESSES`（或显式设置 `SWEEP_ENABLED=true`），就会在后台随主程序一起启动；未配置时自动跳过，不影响再平衡机器人。`-once` 模式不会启动 sweep。
 
 ```sh
-# 空跑预览
-SWEEP_DRY_RUN=true go run ./cmd/sweep
+# 空跑预览：主程序正常启动，但 sweep 只打印不发交易
+SWEEP_DRY_RUN=true go run .
 
-# 实际执行
-go run ./cmd/sweep
+# 实际运行：sweep 与币安再平衡/看板同进程后台运行
+go run .
 
 # 后台常驻
-go build -o bin/sweep ./cmd/sweep
-nohup ./bin/sweep >> sweep.log 2>&1 &
+go build -o binance-spot .
+nohup ./binance-spot >> bot.log 2>&1 &
 ```
 
 默认 RPC 是 `ws://192.168.1.165:8545`，必须启用 WebSocket 和 `eth_subscribe`。程序只接受 chain ID `56`，即 BSC 主网。订阅成功后会先检查一次当前最新区块，再由每个 `newHeads` 推送触发后续检查。行为说明：
