@@ -313,6 +313,27 @@
     return '<span class="badge ' + cls + '">' + esc(label) + "</span>";
   }
 
+  function captureTableScroll(root) {
+    var positions = {};
+    if (!root) return positions;
+    var wraps = root.querySelectorAll(".table-wrap[data-scroll-key]");
+    for (var i = 0; i < wraps.length; i++) {
+      positions[wraps[i].getAttribute("data-scroll-key")] = wraps[i].scrollLeft;
+    }
+    return positions;
+  }
+
+  function restoreTableScroll(root, positions) {
+    if (!root) return;
+    var wraps = root.querySelectorAll(".table-wrap[data-scroll-key]");
+    for (var i = 0; i < wraps.length; i++) {
+      var key = wraps[i].getAttribute("data-scroll-key");
+      if (Object.prototype.hasOwnProperty.call(positions, key)) {
+        wraps[i].scrollLeft = positions[key];
+      }
+    }
+  }
+
   function renderSummary(runs) {
     var completed = runs.filter(function (run) { return run.status === "completed"; }).length;
     var orders = runs.reduce(function (sum, run) { return sum + (run.orders ? run.orders.length : 0); }, 0);
@@ -328,7 +349,7 @@
       '<div class="tile"><span>最近状态</span><strong><span class="badge ' + latestStatus[1] + '">' + esc(latestStatus[0]) + "</span></strong></div>";
   }
 
-  function renderPositions(positions) {
+  function renderPositions(positions, scrollKey) {
     var rows = positions.map(function (p) {
       var deviation = Number(p.current_value) - Number(p.target_value);
       var deviationCls = deviation >= 0 ? "pos" : "neg";
@@ -345,13 +366,13 @@
         "</tr>";
     }).join("");
 
-    return '<h3>持仓快照</h3><div class="table-wrap"><table><thead><tr>' +
+    return '<h3>持仓快照</h3><div class="table-wrap"' + (scrollKey ? ' data-scroll-key="' + esc(scrollKey) + '"' : "") + '><table><thead><tr>' +
       "<th>资产</th><th class='num'>权重</th><th class='num'>可用</th><th class='num'>冻结</th>" +
       "<th class='num'>买一价</th><th class='num'>当前价值</th><th class='num'>目标价值</th><th class='num'>偏离</th>" +
       "</tr></thead><tbody>" + rows + "</tbody></table></div>";
   }
 
-  function renderOrders(orders) {
+  function renderOrders(orders, scrollKey) {
     var rows = orders.map(function (o) {
       return "<tr>" +
         "<td>" + esc(fmtTime(o.created_at)) + "</td>" +
@@ -368,7 +389,7 @@
     }).join("");
 
     return '<h3>订单记录 <span class="muted">(' + orders.length + ")</span></h3>" +
-      '<div class="table-wrap"><table><thead><tr>' +
+      '<div class="table-wrap"' + (scrollKey ? ' data-scroll-key="' + esc(scrollKey) + '"' : "") + '><table><thead><tr>' +
       "<th>时间</th><th>方向</th><th>交易对</th><th class='num'>限价</th><th class='num'>数量</th>" +
       "<th class='num'>成交数量</th><th class='num'>成交额</th><th>状态</th><th class='num'>订单号</th><th>错误</th>" +
       "</tr></thead><tbody>" + rows + "</tbody></table></div>";
@@ -401,13 +422,13 @@
       "</div>";
 
     if (positions.length) {
-      body += renderPositions(positions);
+      body += renderPositions(positions, "run-" + run.id + "-positions");
     } else {
       body += '<p class="muted">本次没有持仓快照。</p>';
     }
 
     if (orders.length) {
-      body += renderOrders(orders);
+      body += renderOrders(orders, "run-" + run.id + "-orders");
     } else {
       body += '<p class="muted">本次没有提交订单。</p>';
     }
@@ -418,7 +439,124 @@
   function render(runs) {
     renderSummary(runs);
     document.getElementById("empty").hidden = runs.length > 0;
-    document.getElementById("runs").innerHTML = runs.map(renderRun).join("");
+    var runsEl = document.getElementById("runs");
+    var scrollPositions = captureTableScroll(runsEl);
+    runsEl.innerHTML = runs.map(renderRun).join("");
+    restoreTableScroll(runsEl, scrollPositions);
+  }
+
+  var liveTable = null;
+
+  function liveRowKey(row) {
+    return String(row.asset || "") + "\u0000" + String(row.symbol || "");
+  }
+
+  function buildLiveTable(rows) {
+    var tableEl = document.getElementById("live-table");
+    var oldWrap = tableEl.querySelector(".table-wrap");
+    var scrollLeft = oldWrap ? oldWrap.scrollLeft : 0;
+    tableEl.innerHTML = '<div class="table-wrap" data-scroll-key="live"><table><thead><tr>' +
+      "<th>资产</th><th class='num'>目标权重</th><th class='num'>当前权重</th><th class='num'>偏离</th>" +
+      "<th class='num'>价格</th><th class='num'>可用</th><th class='num'>当前价值</th><th class='num'>目标价值</th>" +
+      "<th>操作</th><th class='num'>金额</th>" +
+      "</tr></thead><tbody></tbody></table></div>";
+    var wrap = tableEl.querySelector(".table-wrap");
+    var tbody = wrap.querySelector("tbody");
+    var entries = rows.map(function (row) {
+      var tr = document.createElement("tr");
+      tr.innerHTML =
+        '<td><span class="asset"></span><span class="muted symbol-suffix"></span></td>' +
+        '<td class="num"></td>' +
+        '<td class="num"><span class="weight-text"></span><div class="bars"><span></span><i></i></div></td>' +
+        '<td class="dev-cell"><div class="dev-line"><span class="dev-text"></span>' +
+          '<div class="dev-track"><i></i><span class="dev-fill"></span></div></div></td>' +
+        '<td class="num"></td>' +
+        '<td class="num"></td>' +
+        '<td class="num"></td>' +
+        '<td class="num"></td>' +
+        '<td><span class="action-tag"></span></td>' +
+        '<td class="num"></td>';
+      tbody.appendChild(tr);
+      var cells = tr.cells;
+      return {
+        key: liveRowKey(row),
+        asset: cells[0].querySelector(".asset"),
+        symbolSuffix: cells[0].querySelector(".symbol-suffix"),
+        targetWeight: cells[1],
+        currentWeight: cells[2].querySelector(".weight-text"),
+        barFill: cells[2].querySelector(".bars > span"),
+        barTarget: cells[2].querySelector(".bars > i"),
+        deviation: cells[3].querySelector(".dev-text"),
+        devFill: cells[3].querySelector(".dev-fill"),
+        price: cells[4],
+        free: cells[5],
+        currentValue: cells[6],
+        targetValue: cells[7],
+        action: cells[8].querySelector(".action-tag"),
+        amount: cells[9]
+      };
+    });
+    liveTable = {
+      keys: rows.map(liveRowKey),
+      entries: entries,
+      wrap: wrap
+    };
+    wrap.scrollLeft = scrollLeft;
+    return liveTable;
+  }
+
+  function ensureLiveTable(rows) {
+    var keys = rows.map(liveRowKey);
+    if (liveTable && liveTable.keys.length === keys.length) {
+      var same = true;
+      for (var i = 0; i < keys.length; i++) {
+        if (liveTable.keys[i] !== keys[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return liveTable;
+    }
+    return buildLiveTable(rows);
+  }
+
+  function updateLiveTable(rows, maxAbs) {
+    var table = ensureLiveTable(rows);
+    rows.forEach(function (row, index) {
+      var entry = table.entries[index];
+      var deviation = Number(row.deviation) || 0;
+      var gap = Number(row.gap_value) || 0;
+      var currentWidth = Math.max(0, Math.min(100, Number(row.current_weight) || 0));
+      var targetLeft = Math.max(0, Math.min(100, Number(row.target_weight) || 0));
+      var half = Math.min(50, Math.abs(deviation) / maxAbs * 50);
+      var fillClass = deviation >= 0 ? "over" : "under";
+      var devClass = deviation >= 0 ? "neg" : "pos";
+      var actionClass = gap > 0 ? "tag-sell" : gap < 0 ? "tag-buy" : "tag-hold";
+      var actionText = gap > 0 ? "卖出" : gap < 0 ? "买入" : "持有";
+      var amount = gap === 0 ? "-" : num(Math.abs(gap)) + " USDT";
+      var priceText = Number(row.price) > 0 ? price(row.price) : "-";
+      var hasSuffix = !!(row.symbol && row.symbol !== row.asset);
+
+      entry.asset.textContent = row.asset || "";
+      entry.symbolSuffix.textContent = hasSuffix ? " " + row.symbol : "";
+      entry.symbolSuffix.style.display = hasSuffix ? "" : "none";
+      entry.targetWeight.textContent = pct(row.target_weight);
+      entry.currentWeight.textContent = pct(row.current_weight);
+      entry.barFill.style.width = currentWidth + "%";
+      entry.barTarget.style.left = targetLeft + "%";
+      entry.deviation.className = devClass;
+      entry.deviation.textContent = (deviation >= 0 ? "+" : "") + num(deviation) + " pp";
+      entry.devFill.className = "dev-fill " + fillClass;
+      entry.devFill.style.left = deviation >= 0 ? "50%" : (50 - half) + "%";
+      entry.devFill.style.width = half + "%";
+      entry.price.textContent = priceText;
+      entry.free.textContent = qty(row.free);
+      entry.currentValue.textContent = num(row.current_value);
+      entry.targetValue.textContent = num(row.target_value);
+      entry.action.className = actionClass;
+      entry.action.textContent = actionText;
+      entry.amount.textContent = amount;
+    });
   }
 
   function renderLive(snapshot) {
@@ -430,6 +568,7 @@
     var tableEl = document.getElementById("live-table");
     if (!rows.length) {
       metricsEl.innerHTML = "";
+      liveTable = null;
       tableEl.innerHTML = '<p class="muted">等待持仓与实时行情数据…</p>';
       return;
     }
@@ -447,48 +586,7 @@
       if (value > maxAbs) maxAbs = value;
     });
 
-    var body = rows.map(function (row) {
-      var deviation = Number(row.deviation) || 0;
-      var gap = Number(row.gap_value) || 0;
-      var currentWidth = Math.max(0, Math.min(100, Number(row.current_weight) || 0));
-      var targetLeft = Math.max(0, Math.min(100, Number(row.target_weight) || 0));
-      var half = Math.min(50, Math.abs(deviation) / maxAbs * 50);
-      var fillStyle = deviation >= 0
-        ? "left:50%;width:" + half + "%"
-        : "left:" + (50 - half) + "%;width:" + half + "%";
-      var fillClass = deviation >= 0 ? "over" : "under";
-      var devClass = deviation >= 0 ? "neg" : "pos";
-      var action = gap > 0 ? '<span class="tag-sell">卖出</span>'
-        : gap < 0 ? '<span class="tag-buy">买入</span>'
-        : '<span class="tag-hold">持有</span>';
-      var amount = gap === 0 ? "-" : num(Math.abs(gap)) + " USDT";
-      var priceText = Number(row.price) > 0 ? price(row.price) : "-";
-      var symbolSuffix = row.symbol && row.symbol !== row.asset
-        ? ' <span class="muted">' + esc(row.symbol) + "</span>"
-        : "";
-
-      return "<tr>" +
-        '<td><span class="asset">' + esc(row.asset) + "</span>" + symbolSuffix + "</td>" +
-        '<td class="num">' + pct(row.target_weight) + "</td>" +
-        '<td class="num">' + pct(row.current_weight) +
-          '<div class="bars"><span style="width:' + currentWidth + '%"></span><i style="left:' + targetLeft + '%"></i></div></td>' +
-        '<td class="dev-cell"><div class="dev-line"><span class="' + devClass + '">' +
-          (deviation >= 0 ? "+" : "") + num(deviation) + " pp</span>" +
-          '<div class="dev-track"><i></i><span class="dev-fill ' + fillClass + '" style="' + fillStyle + '"></span></div></div></td>' +
-        '<td class="num">' + priceText + "</td>" +
-        '<td class="num">' + qty(row.free) + "</td>" +
-        '<td class="num">' + num(row.current_value) + "</td>" +
-        '<td class="num">' + num(row.target_value) + "</td>" +
-        "<td>" + action + "</td>" +
-        '<td class="num">' + amount + "</td>" +
-        "</tr>";
-    }).join("");
-
-    tableEl.innerHTML = '<div class="table-wrap"><table><thead><tr>' +
-      "<th>资产</th><th class='num'>目标权重</th><th class='num'>当前权重</th><th class='num'>偏离</th>" +
-      "<th class='num'>价格</th><th class='num'>可用</th><th class='num'>当前价值</th><th class='num'>目标价值</th>" +
-      "<th>操作</th><th class='num'>金额</th>" +
-      "</tr></thead><tbody>" + body + "</tbody></table></div>";
+    updateLiveTable(rows, maxAbs);
   }
 
   function setLiveBadge(text, cls) {
@@ -548,6 +646,7 @@
   }
 
   var loading = false;
+  var lastRunsPayload = null;
 
   async function load() {
     if (loading) return;
@@ -558,9 +657,13 @@
     try {
       var response = await fetch("/api/rebalances", { cache: "no-store" });
       if (!response.ok) throw new Error("HTTP " + response.status);
-      var data = await response.json();
+      var payload = await response.text();
+      var data = JSON.parse(payload);
       var runs = Array.isArray(data) ? data : [];
-      render(runs);
+      if (payload !== lastRunsPayload) {
+        render(runs);
+        lastRunsPayload = payload;
+      }
       statusEl.textContent = "最后更新：" + new Date().toLocaleTimeString("zh-CN", { hour12: false });
     } catch (error) {
       statusEl.textContent = "加载失败：" + error.message;
