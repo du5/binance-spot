@@ -753,6 +753,77 @@ func (s *Store) ListAggregatedAllocationCandles(ctx context.Context, symbol stri
 	return candles, nil
 }
 
+// EarliestAllocationCandleTs 返回指定周期表中最小的 ts, 无数据时返回 0。
+func (s *Store) EarliestAllocationCandleTs(ctx context.Context, intervalSec int) (int64, error) {
+	table, ok := allocationTableForInterval(int64(intervalSec))
+	if !ok {
+		return 0, fmt.Errorf("无效的 K 线周期: %d", intervalSec)
+	}
+	var ts sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT MIN(ts) FROM %s`, table)).Scan(&ts); err != nil {
+		return 0, fmt.Errorf("查询最早 K 线时间失败: %w", err)
+	}
+	if !ts.Valid {
+		return 0, nil
+	}
+	return ts.Int64, nil
+}
+
+// UpsertIntervalAllocationCandles 直接写入指定周期表, 用于历史 K 线回填, 不触发链式聚合。
+func (s *Store) UpsertIntervalAllocationCandles(ctx context.Context, intervalSec int, candles []AllocationCandle) error {
+	if len(candles) == 0 {
+		return nil
+	}
+	if intervalSec == 1 {
+		return s.UpsertAllocationCandles(ctx, candles)
+	}
+	table, ok := allocationTableForInterval(int64(intervalSec))
+	if !ok {
+		return fmt.Errorf("无效的 K 线周期: %d", intervalSec)
+	}
+	const batchSize = 1000
+	for start := 0; start < len(candles); start += batchSize {
+		end := min(start+batchSize, len(candles))
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("开始历史 K 线事务失败: %w", err)
+		}
+		if err := upsertAllocationCandlesInto(ctx, tx, table, candles[start:end]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("写入历史 K 线到 %s 失败: %w", table, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("提交历史 K 线到 %s 失败: %w", table, err)
+		}
+	}
+	return nil
+}
+
+// GetKlineMeta 读取 K 线元数据, 不存在时返回空字符串。
+func (s *Store) GetKlineMeta(ctx context.Context, key string) (string, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM kline_meta WHERE key = ?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取 K 线元数据 %s 失败: %w", key, err)
+	}
+	return value, nil
+}
+
+// SetKlineMeta 写入或更新 K 线元数据。
+func (s *Store) SetKlineMeta(ctx context.Context, key, value string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO kline_meta(key, value) VALUES(?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		key, value,
+	); err != nil {
+		return fmt.Errorf("保存 K 线元数据 %s 失败: %w", key, err)
+	}
+	return nil
+}
+
 // PruneAllocationCandles 按各周期保留时长清理过期 K 线数据。
 func (s *Store) PruneAllocationCandles(ctx context.Context, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)

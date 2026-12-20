@@ -428,3 +428,44 @@ func TestPruneAllocationCandles(t *testing.T) {
 		}
 	}
 }
+
+func TestIntervalCandlesAndMeta(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "interval.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	if ts, err := st.EarliestAllocationCandleTs(ctx, 14400); err != nil || ts != 0 {
+		t.Fatalf("Earliest empty = %d, %v; want 0, nil", ts, err)
+	}
+	if err := st.UpsertIntervalAllocationCandles(ctx, 14400, []AllocationCandle{
+		{Symbol: "BTCUSDT", Ts: 14400, ValueOpen: 100, ValueHigh: 110, ValueLow: 90, ValueClose: 105},
+	}); err != nil {
+		t.Fatalf("UpsertIntervalAllocationCandles: %v", err)
+	}
+	if ts, err := st.EarliestAllocationCandleTs(ctx, 14400); err != nil || ts != 14400 {
+		t.Fatalf("Earliest = %d, %v; want 14400, nil", ts, err)
+	}
+	rows, err := st.ListAggregatedAllocationCandles(ctx, "BTCUSDT", 14400, 10)
+	if err != nil || len(rows) != 1 || rows[0].ValueClose != 105 {
+		t.Fatalf("4h rows = %#v, err=%v", rows, err)
+	}
+
+	if val, err := st.GetKlineMeta(ctx, "missing"); err != nil || val != "" {
+		t.Fatalf("GetKlineMeta missing = %q, %v; want empty, nil", val, err)
+	}
+	if err := st.SetKlineMeta(ctx, "test_key", "1"); err != nil {
+		t.Fatalf("SetKlineMeta: %v", err)
+	}
+	if val, err := st.GetKlineMeta(ctx, "test_key"); err != nil || val != "1" {
+		t.Fatalf("GetKlineMeta = %q, %v; want 1, nil", val, err)
+	}
+	if err := st.SetKlineMeta(ctx, "test_key", "2"); err != nil {
+		t.Fatalf("SetKlineMeta update: %v", err)
+	}
+	if val, err := st.GetKlineMeta(ctx, "test_key"); err != nil || val != "2" {
+		t.Fatalf("GetKlineMeta updated = %q, %v; want 2, nil", val, err)
+	}
+}

@@ -97,6 +97,10 @@ type CandleWriter interface {
 	UpsertAllocationCandles(ctx context.Context, candles []store.AllocationCandle) error
 	LatestAllocationCandleTs(ctx context.Context) (int64, error)
 	PruneAllocationCandles(ctx context.Context, now time.Time) error
+	EarliestAllocationCandleTs(ctx context.Context, intervalSec int) (int64, error)
+	UpsertIntervalAllocationCandles(ctx context.Context, intervalSec int, candles []store.AllocationCandle) error
+	GetKlineMeta(ctx context.Context, key string) (string, error)
+	SetKlineMeta(ctx context.Context, key, value string) error
 }
 
 type candleAccum struct {
@@ -332,9 +336,10 @@ func (s *Service) runPriceStream(ctx context.Context, symbols []string, lastCand
 		log.Printf("已订阅币安 bookTicker: %d 个交易对", len(symbols))
 		if !restStarted {
 			restStarted = true
-			// 先建立 WS 订阅, 再通过 REST 补齐初始盘口并回填停机期间的 K 线空档。
+			// 先建立 WS 订阅, 再通过 REST 补齐初始盘口、回填停机空档及历史 4h/1d K 线。
 			go s.loadInitialPrices(ctx, symbols)
 			go s.backfillGap(ctx, lastCandleTs)
+			go s.backfillHistoricalCandles(ctx, time.Now())
 		}
 
 		select {

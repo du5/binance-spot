@@ -50,8 +50,11 @@ func TestBuildSnapshot(t *testing.T) {
 }
 
 type fakeCandleWriter struct {
-	upserted []store.AllocationCandle
-	latestTs int64
+	upserted         []store.AllocationCandle
+	latestTs         int64
+	earliest         map[int]int64
+	intervalUpserted map[int][]store.AllocationCandle
+	meta             map[string]string
 }
 
 func (f *fakeCandleWriter) UpsertAllocationCandles(_ context.Context, candles []store.AllocationCandle) error {
@@ -64,6 +67,30 @@ func (f *fakeCandleWriter) LatestAllocationCandleTs(context.Context) (int64, err
 }
 
 func (f *fakeCandleWriter) PruneAllocationCandles(context.Context, time.Time) error {
+	return nil
+}
+
+func (f *fakeCandleWriter) EarliestAllocationCandleTs(_ context.Context, intervalSec int) (int64, error) {
+	return f.earliest[intervalSec], nil
+}
+
+func (f *fakeCandleWriter) UpsertIntervalAllocationCandles(_ context.Context, intervalSec int, candles []store.AllocationCandle) error {
+	if f.intervalUpserted == nil {
+		f.intervalUpserted = make(map[int][]store.AllocationCandle)
+	}
+	f.intervalUpserted[intervalSec] = append(f.intervalUpserted[intervalSec], candles...)
+	return nil
+}
+
+func (f *fakeCandleWriter) GetKlineMeta(_ context.Context, key string) (string, error) {
+	return f.meta[key], nil
+}
+
+func (f *fakeCandleWriter) SetKlineMeta(_ context.Context, key, value string) error {
+	if f.meta == nil {
+		f.meta = make(map[string]string)
+	}
+	f.meta[key] = value
 	return nil
 }
 
@@ -424,5 +451,123 @@ func TestStreamStaysActiveWithoutClients(t *testing.T) {
 			t.Fatal("最后一个前端断开后订阅应保持运行")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type fakeHistoryClient struct {
+	balances map[string]spot.AssetBalance
+	klines   map[string][]spot.PriceKline
+	requests []string
+}
+
+func (f *fakeHistoryClient) Balances(context.Context) (map[string]spot.AssetBalance, error) {
+	return f.balances, nil
+}
+
+func (f *fakeHistoryClient) Klines(_ context.Context, symbol, interval string, startTime, endTime int64, limit int) ([]spot.PriceKline, error) {
+	f.requests = append(f.requests, symbol+"@"+interval)
+	rows := f.klines[symbol+"@"+interval]
+	result := make([]spot.PriceKline, 0, len(rows))
+	for _, kline := range rows {
+		if kline.OpenTime >= startTime && kline.OpenTime <= endTime {
+			result = append(result, kline)
+			if len(result) == limit {
+				break
+			}
+		}
+	}
+	return result, nil
+}
+
+func TestBackfillHistoricalCandles(t *testing.T) {
+	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	anchor1s := now.Add(-2 * 24 * time.Hour).Unix()
+	earliest4h := anchor1s
+	earliest1d := anchor1s
+
+	client := &fakeHistoryClient{
+		balances: map[string]spot.AssetBalance{
+			"BTC":  {Free: 1},
+			"USDT": {Free: 40},
+		},
+		klines: map[string][]spot.PriceKline{
+			"BTCUSDT@4h": {
+				{OpenTime: (earliest4h - 14400) * 1000, Open: 100, High: 110, Low: 90, Close: 105},
+				{OpenTime: (earliest4h - 28800) * 1000, Open: 105, High: 115, Low: 95, Close: 110},
+			},
+			"BTCUSDT@1d": {
+				{OpenTime: (earliest1d - 86400) * 1000, Open: 200, High: 220, Low: 180, Close: 210},
+			},
+		},
+	}
+	s := New(client, map[string]float64{"BTC": 60, "USDT": 40})
+	writer := &fakeCandleWriter{
+		earliest: map[int]int64{1: anchor1s},
+	}
+	s.SetCandleWriter(writer)
+
+	s.backfillHistoricalCandles(context.Background(), now)
+
+	if got := writer.meta["allocation_history_backfill_v1_4h"]; got != "1" {
+		t.Fatalf("4h meta = %q, want 1", got)
+	}
+	if got := writer.meta["allocation_history_backfill_v1_1d"]; got != "1" {
+		t.Fatalf("1d meta = %q, want 1", got)
+	}
+
+	rows4h := writer.intervalUpserted[14400]
+	if len(rows4h) != 6 {
+		t.Fatalf("4h rows = %d, want 6 (2 buckets × 3 symbols): %#v", len(rows4h), rows4h)
+	}
+	byKey4h := make(map[string]store.AllocationCandle)
+	for _, row := range rows4h {
+		byKey4h[row.Symbol+"@"+strconv.FormatInt(row.Ts, 10)] = row
+	}
+	btc, ok := byKey4h["BTCUSDT@"+strconv.FormatInt(earliest4h-14400, 10)]
+	if !ok {
+		t.Fatalf("missing BTC 4h candle: %#v", rows4h)
+	}
+	if btc.ValueOpen != 100 || btc.ValueHigh != 110 || btc.ValueLow != 90 || btc.ValueClose != 105 || btc.TargetWeight != 60 {
+		t.Fatalf("BTC 4h candle = %#v", btc)
+	}
+	wantWeightOpen := 100.0 / 140 * 100
+	wantWeightHigh := 110.0 / 150 * 100
+	wantWeightLow := 90.0 / 130 * 100
+	wantWeightClose := 105.0 / 145 * 100
+	if math.Abs(btc.WeightOpen-wantWeightOpen) > 1e-9 ||
+		math.Abs(btc.WeightHigh-wantWeightHigh) > 1e-9 ||
+		math.Abs(btc.WeightLow-wantWeightLow) > 1e-9 ||
+		math.Abs(btc.WeightClose-wantWeightClose) > 1e-9 {
+		t.Fatalf("BTC 4h weight = %#v, want %.6f/%.6f/%.6f/%.6f",
+			btc, wantWeightOpen, wantWeightHigh, wantWeightLow, wantWeightClose)
+	}
+	total, ok := byKey4h["__TOTAL__@"+strconv.FormatInt(earliest4h-14400, 10)]
+	if !ok {
+		t.Fatalf("missing TOTAL 4h candle: %#v", rows4h)
+	}
+	if total.ValueOpen != 140 || total.ValueHigh != 150 || total.ValueLow != 130 || total.ValueClose != 145 {
+		t.Fatalf("TOTAL 4h candle = %#v", total)
+	}
+
+	rows1d := writer.intervalUpserted[86400]
+	if len(rows1d) != 3 {
+		t.Fatalf("1d rows = %d, want 3 (1 bucket × 3 symbols): %#v", len(rows1d), rows1d)
+	}
+	byKey1d := make(map[string]store.AllocationCandle)
+	for _, row := range rows1d {
+		byKey1d[row.Symbol+"@"+strconv.FormatInt(row.Ts, 10)] = row
+	}
+	total1d, ok := byKey1d["__TOTAL__@"+strconv.FormatInt(earliest1d-86400, 10)]
+	if !ok || total1d.ValueOpen != 240 || total1d.ValueHigh != 260 || total1d.ValueLow != 220 || total1d.ValueClose != 250 {
+		t.Fatalf("TOTAL 1d candle = %#v, ok=%v", total1d, ok)
+	}
+
+	// 已完成回填后再次执行不应重复请求和写入。
+	requestCount := len(client.requests)
+	rowCount4h := len(writer.intervalUpserted[14400])
+	s.backfillHistoricalCandles(context.Background(), now)
+	if len(client.requests) != requestCount || len(writer.intervalUpserted[14400]) != rowCount4h {
+		t.Fatalf("second backfill should be skipped: requests %d -> %d, rows %d -> %d",
+			requestCount, len(client.requests), rowCount4h, len(writer.intervalUpserted[14400]))
 	}
 }
