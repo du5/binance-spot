@@ -63,6 +63,10 @@ func (f *fakeCandleWriter) LatestAllocationCandleTs(context.Context) (int64, err
 	return f.latestTs, nil
 }
 
+func (f *fakeCandleWriter) PruneAllocationCandles(context.Context, time.Time) error {
+	return nil
+}
+
 func TestRecordCandles(t *testing.T) {
 	s := New(nil, map[string]float64{"BTC": 60, "USDT": 40})
 	writer := &fakeCandleWriter{}

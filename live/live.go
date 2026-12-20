@@ -27,6 +27,9 @@ const (
 	writeTimeout           = 5 * time.Second
 	clientSendBuffer       = 8
 	quoteAsset             = "USDT"
+
+	candleMaintenanceInterval = 10 * time.Minute
+	candlePruneTimeout        = 30 * time.Second
 )
 
 // Row 是资产配置表的一行。
@@ -89,10 +92,11 @@ type QuoteReader interface {
 	BookTickers(ctx context.Context, symbols []string) (map[string]spot.PriceQuote, error)
 }
 
-// CandleWriter 是实时组合快照写入 1 秒 K 线的存储接口。
+// CandleWriter 是实时组合快照写入 K 线及清理过期数据的存储接口。
 type CandleWriter interface {
 	UpsertAllocationCandles(ctx context.Context, candles []store.AllocationCandle) error
 	LatestAllocationCandleTs(ctx context.Context) (int64, error)
+	PruneAllocationCandles(ctx context.Context, now time.Time) error
 }
 
 type candleAccum struct {
@@ -268,6 +272,7 @@ func (s *Service) ensureStreamLocked() {
 	go s.runPriceStream(streamCtx, s.cryptoPriceSymbols(), lastCandleTs)
 	go s.runBalanceLoop(streamCtx)
 	go s.runBroadcastLoop(streamCtx)
+	go s.runMaintenanceLoop(streamCtx)
 }
 
 func (s *Service) removeClient(c *client) {
@@ -439,6 +444,34 @@ func (s *Service) runBroadcastLoop(ctx context.Context) {
 			snapshot := s.publish()
 			s.recordCandles(snapshot, time.Now())
 		}
+	}
+}
+
+func (s *Service) runMaintenanceLoop(ctx context.Context) {
+	s.pruneCandles(ctx, time.Now())
+	ticker := time.NewTicker(candleMaintenanceInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.pruneCandles(ctx, now)
+		}
+	}
+}
+
+func (s *Service) pruneCandles(ctx context.Context, now time.Time) {
+	s.candleMu.Lock()
+	writer := s.candleWriter
+	s.candleMu.Unlock()
+	if writer == nil {
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(ctx, candlePruneTimeout)
+	defer cancel()
+	if err := writer.PruneAllocationCandles(pruneCtx, now); err != nil && ctx.Err() == nil {
+		log.Printf("清理过期 K 线数据失败: %v", err)
 	}
 }
 

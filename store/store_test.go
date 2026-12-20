@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -221,5 +223,208 @@ func TestAggregateAllocationCandles(t *testing.T) {
 	empty, err := st.ListAggregatedAllocationCandles(ctx, "NOPEUSDT", 60, 2)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("empty = %v, %v", empty, err)
+	}
+}
+
+func TestAggregateAllocationCandleChain(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "chain.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	rows := []AllocationCandle{
+		{Symbol: "BTCUSDT", Ts: 0, WeightOpen: 40, WeightHigh: 41, WeightLow: 39, WeightClose: 40.5, ValueOpen: 100, ValueHigh: 110, ValueLow: 90, ValueClose: 101, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 60, WeightOpen: 40.5, WeightHigh: 42, WeightLow: 39.5, WeightClose: 41, ValueOpen: 101, ValueHigh: 120, ValueLow: 95, ValueClose: 115, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 900, WeightOpen: 41, WeightHigh: 43, WeightLow: 40, WeightClose: 42, ValueOpen: 115, ValueHigh: 130, ValueLow: 100, ValueClose: 125, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 3600, WeightOpen: 42, WeightHigh: 44, WeightLow: 41, WeightClose: 43, ValueOpen: 125, ValueHigh: 140, ValueLow: 120, ValueClose: 135, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 14400, WeightOpen: 43, WeightHigh: 45, WeightLow: 42, WeightClose: 44, ValueOpen: 135, ValueHigh: 150, ValueLow: 130, ValueClose: 145, TargetWeight: 36},
+		{Symbol: "BTCUSDT", Ts: 86400, WeightOpen: 44, WeightHigh: 46, WeightLow: 43, WeightClose: 45, ValueOpen: 145, ValueHigh: 160, ValueLow: 140, ValueClose: 155, TargetWeight: 36},
+	}
+	if err := st.UpsertAllocationCandles(ctx, rows); err != nil {
+		t.Fatalf("UpsertAllocationCandles: %v", err)
+	}
+
+	type want struct {
+		ts                     int64
+		open, high, low, close float64
+	}
+	check := func(intervalSec, wantCount int, wants []want) {
+		t.Helper()
+		candles, err := st.ListAggregatedAllocationCandles(ctx, "BTCUSDT", intervalSec, 100)
+		if err != nil {
+			t.Fatalf("ListAggregatedAllocationCandles(%d): %v", intervalSec, err)
+		}
+		if len(candles) != wantCount {
+			t.Fatalf("interval %d len = %d, want %d: %#v", intervalSec, len(candles), wantCount, candles)
+		}
+		for i, w := range wants {
+			c := candles[i]
+			if c.Ts != w.ts || c.ValueOpen != w.open || c.ValueHigh != w.high || c.ValueLow != w.low || c.ValueClose != w.close {
+				t.Fatalf("interval %d candle[%d] = %#v, want ts=%d O/H/L/C=%v/%v/%v/%v",
+					intervalSec, i, c, w.ts, w.open, w.high, w.low, w.close)
+			}
+		}
+	}
+
+	check(1, 6, []want{
+		{0, 100, 110, 90, 101}, {60, 101, 120, 95, 115}, {900, 115, 130, 100, 125},
+		{3600, 125, 140, 120, 135}, {14400, 135, 150, 130, 145}, {86400, 145, 160, 140, 155},
+	})
+	check(60, 6, []want{
+		{0, 100, 110, 90, 101}, {60, 101, 120, 95, 115}, {900, 115, 130, 100, 125},
+		{3600, 125, 140, 120, 135}, {14400, 135, 150, 130, 145}, {86400, 145, 160, 140, 155},
+	})
+	check(900, 5, []want{
+		{0, 100, 120, 90, 115}, {900, 115, 130, 100, 125}, {3600, 125, 140, 120, 135},
+		{14400, 135, 150, 130, 145}, {86400, 145, 160, 140, 155},
+	})
+	check(3600, 4, []want{
+		{0, 100, 130, 90, 125}, {3600, 125, 140, 120, 135}, {14400, 135, 150, 130, 145}, {86400, 145, 160, 140, 155},
+	})
+	check(14400, 3, []want{
+		{0, 100, 140, 90, 135}, {14400, 135, 150, 130, 145}, {86400, 145, 160, 140, 155},
+	})
+	check(86400, 2, []want{
+		{0, 100, 150, 90, 145}, {86400, 145, 160, 140, 155},
+	})
+}
+
+func TestOpenMigratesLegacyAllocationCandles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	stmts := []string{
+		`CREATE TABLE allocation_candles (
+			symbol TEXT NOT NULL,
+			ts INTEGER NOT NULL,
+			weight_open REAL NOT NULL DEFAULT 0,
+			weight_high REAL NOT NULL DEFAULT 0,
+			weight_low REAL NOT NULL DEFAULT 0,
+			weight_close REAL NOT NULL DEFAULT 0,
+			value_open REAL NOT NULL DEFAULT 0,
+			value_high REAL NOT NULL DEFAULT 0,
+			value_low REAL NOT NULL DEFAULT 0,
+			value_close REAL NOT NULL DEFAULT 0,
+			target_weight REAL NOT NULL DEFAULT 0,
+			PRIMARY KEY (symbol, ts)
+		);`,
+		`INSERT INTO allocation_candles(symbol, ts, weight_open, weight_high, weight_low, weight_close, value_open, value_high, value_low, value_close, target_weight)
+		 VALUES('BTCUSDT', 60, 40, 42, 39, 41, 400, 420, 390, 410, 36);`,
+		`INSERT INTO allocation_candles(symbol, ts, weight_open, weight_high, weight_low, weight_close, value_open, value_high, value_low, value_close, target_weight)
+		 VALUES('BTCUSDT', 180, 41, 45, 40, 44, 410, 450, 400, 440, 36);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := raw.Exec(stmt); err != nil {
+			raw.Close()
+			t.Fatalf("init legacy db: %v", err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open legacy db: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	legacyCount := 0
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'allocation_candles'`).Scan(&legacyCount); err != nil {
+		t.Fatalf("query legacy table: %v", err)
+	}
+	if legacyCount != 0 {
+		t.Fatalf("legacy allocation_candles still exists")
+	}
+
+	recent, err := st.ListRecentAllocationCandles(ctx, "BTCUSDT", 10)
+	if err != nil {
+		t.Fatalf("ListRecentAllocationCandles: %v", err)
+	}
+	if len(recent) != 2 || recent[0].Ts != 60 || recent[1].Ts != 180 {
+		t.Fatalf("recent = %#v, want 60 then 180", recent)
+	}
+
+	minute, err := st.ListAggregatedAllocationCandles(ctx, "BTCUSDT", 60, 10)
+	if err != nil {
+		t.Fatalf("ListAggregatedAllocationCandles(60): %v", err)
+	}
+	if len(minute) != 2 || minute[0].Ts != 60 || minute[1].Ts != 180 || minute[1].ValueClose != 440 {
+		t.Fatalf("minute = %#v, want buckets 60 and 180 with close 440", minute)
+	}
+	quarter, err := st.ListAggregatedAllocationCandles(ctx, "BTCUSDT", 900, 10)
+	if err != nil {
+		t.Fatalf("ListAggregatedAllocationCandles(900): %v", err)
+	}
+	if len(quarter) != 1 || quarter[0].Ts != 0 || quarter[0].ValueOpen != 400 || quarter[0].ValueHigh != 450 || quarter[0].ValueClose != 440 {
+		t.Fatalf("15m = %#v, want one bucket 0 O/H/C 400/450/440", quarter)
+	}
+}
+
+func TestPruneAllocationCandles(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "prune.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	nowUnix := now.Unix()
+	insert := func(table string, ts int64) {
+		t.Helper()
+		if _, err := st.db.Exec(fmt.Sprintf(`INSERT INTO %s(symbol, ts) VALUES('TEST', ?)`, table), ts); err != nil {
+			t.Fatalf("insert %s ts %d: %v", table, ts, err)
+		}
+	}
+	oldOrBoundary := make(map[string][2]int64)
+	for i, spec := range allocationTableSpecs {
+		if spec.retention > 0 {
+			align := spec.intervalSec
+			if i+1 < len(allocationTableSpecs) {
+				align = allocationTableSpecs[i+1].intervalSec
+			}
+			cutoff := now.Add(-spec.retention).Unix()
+			cutoff = (cutoff / align) * align
+			oldTs := cutoff - spec.intervalSec
+			boundaryTs := cutoff
+			insert(spec.table, oldTs)
+			insert(spec.table, boundaryTs)
+			oldOrBoundary[spec.table] = [2]int64{oldTs, boundaryTs}
+			continue
+		}
+		oldTs := now.Add(-10 * 365 * 24 * time.Hour).Unix()
+		oldTs = (oldTs / spec.intervalSec) * spec.intervalSec
+		newTs := (nowUnix / spec.intervalSec) * spec.intervalSec
+		insert(spec.table, oldTs)
+		insert(spec.table, newTs)
+		oldOrBoundary[spec.table] = [2]int64{oldTs, newTs}
+	}
+
+	if err := st.PruneAllocationCandles(ctx, now); err != nil {
+		t.Fatalf("PruneAllocationCandles: %v", err)
+	}
+
+	for _, spec := range allocationTableSpecs {
+		tsPair := oldOrBoundary[spec.table]
+		var oldCount, boundaryCount int
+		if err := st.db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE symbol = 'TEST' AND ts = ?`, spec.table), tsPair[0]).Scan(&oldCount); err != nil {
+			t.Fatalf("count old %s: %v", spec.table, err)
+		}
+		if err := st.db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE symbol = 'TEST' AND ts = ?`, spec.table), tsPair[1]).Scan(&boundaryCount); err != nil {
+			t.Fatalf("count boundary %s: %v", spec.table, err)
+		}
+		wantOld := 1
+		if spec.retention > 0 {
+			wantOld = 0
+		}
+		if oldCount != wantOld || boundaryCount != 1 {
+			t.Fatalf("%s old=%d (want %d), boundary/new=%d (want 1)", spec.table, oldCount, wantOld, boundaryCount)
+		}
 	}
 }

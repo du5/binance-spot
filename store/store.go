@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -36,8 +37,36 @@ type OrderRecord struct {
 	Error       string    `json:"error,omitempty"`
 }
 
-// TotalAssetSymbol 是组合总资产 K 线在 allocation_candles 中的保留 symbol。
+// TotalAssetSymbol 是组合总资产 K 线在 K 线表中的保留 symbol。
 const TotalAssetSymbol = "__TOTAL__"
+
+const (
+	allocationCandles1s  = "allocation_candles_1s"
+	allocationCandles1m  = "allocation_candles_1m"
+	allocationCandles15m = "allocation_candles_15m"
+	allocationCandles1h  = "allocation_candles_1h"
+	allocationCandles4h  = "allocation_candles_4h"
+	allocationCandles1d  = "allocation_candles_1d"
+
+	allocationRollupMetaKey = "allocation_rollups_v1"
+)
+
+// allocationTableSpec 描述一个 K 线周期表及其保留时长。
+// retention 为 0 表示永久保留。
+type allocationTableSpec struct {
+	table       string
+	intervalSec int64
+	retention   time.Duration
+}
+
+var allocationTableSpecs = []allocationTableSpec{
+	{table: allocationCandles1s, intervalSec: 1, retention: 7 * 24 * time.Hour},
+	{table: allocationCandles1m, intervalSec: 60, retention: 30 * 24 * time.Hour},
+	{table: allocationCandles15m, intervalSec: 900, retention: 180 * 24 * time.Hour},
+	{table: allocationCandles1h, intervalSec: 3600, retention: 730 * 24 * time.Hour},
+	{table: allocationCandles4h, intervalSec: 14400},
+	{table: allocationCandles1d, intervalSec: 86400},
+}
 
 // AllocationCandle 是 1 秒精度的组合快照 K 线。
 // 普通资产记录占比(百分点)和持仓价值(USDT)的 OHLC;
@@ -145,7 +174,23 @@ func Open(path string) (*Store, error) {
 			error TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_orders_run ON orders(rebalance_id);`,
-		`CREATE TABLE IF NOT EXISTS allocation_candles (
+		`CREATE TABLE IF NOT EXISTS kline_meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
+	}
+	if err := migrateLegacyAllocationCandles(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	for _, statement := range schema {
+		if _, err := db.Exec(statement); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("初始化数据库表失败: %w", err)
+		}
+	}
+	for _, spec := range allocationTableSpecs {
+		createTable := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			symbol TEXT NOT NULL,
 			ts INTEGER NOT NULL,
 			weight_open REAL NOT NULL DEFAULT 0,
@@ -158,13 +203,20 @@ func Open(path string) (*Store, error) {
 			value_close REAL NOT NULL DEFAULT 0,
 			target_weight REAL NOT NULL DEFAULT 0,
 			PRIMARY KEY (symbol, ts)
-		);`,
-	}
-	for _, statement := range schema {
-		if _, err := db.Exec(statement); err != nil {
+		);`, spec.table)
+		createIndex := fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_ts ON %s(ts);`, spec.table, spec.table)
+		if _, err := db.Exec(createTable); err != nil {
 			db.Close()
-			return nil, fmt.Errorf("初始化数据库表失败: %w", err)
+			return nil, fmt.Errorf("初始化 K 线表 %s 失败: %w", spec.table, err)
 		}
+		if _, err := db.Exec(createIndex); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("创建 K 线时间索引 %s 失败: %w", spec.table, err)
+		}
+	}
+	if err := ensureAllocationRollupTables(db); err != nil {
+		db.Close()
+		return nil, err
 	}
 
 	return &Store{db: db}, nil
@@ -360,34 +412,173 @@ func (s *Store) listOrders(ctx context.Context, runID int64) ([]OrderRecord, err
 	return orders, nil
 }
 
-// UpsertAllocationCandles 批量写入或更新 1 秒组合快照 K 线。
-func (s *Store) UpsertAllocationCandles(ctx context.Context, candles []AllocationCandle) error {
+func tableExists(db *sql.DB, name string) (bool, error) {
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// migrateLegacyAllocationCandles 把旧版单表 allocation_candles 重命名为 1 秒表。
+func migrateLegacyAllocationCandles(db *sql.DB) error {
+	legacy, err := tableExists(db, "allocation_candles")
+	if err != nil {
+		return fmt.Errorf("检查旧 K 线表失败: %w", err)
+	}
+	if !legacy {
+		return nil
+	}
+	current, err := tableExists(db, allocationCandles1s)
+	if err != nil {
+		return fmt.Errorf("检查 K 线表失败: %w", err)
+	}
+	if current {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE allocation_candles RENAME TO ` + allocationCandles1s); err != nil {
+		return fmt.Errorf("迁移旧 K 线表失败: %w", err)
+	}
+	return nil
+}
+
+// ensureAllocationRollupTables 在首次升级到分表结构时从 1 秒表逐级回填所有聚合表。
+func ensureAllocationRollupTables(db *sql.DB) error {
+	ctx := context.Background()
+	var value string
+	err := db.QueryRowContext(ctx, `SELECT value FROM kline_meta WHERE key = ?`, allocationRollupMetaKey).Scan(&value)
+	if err == nil && value == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("读取 K 线聚合迁移状态失败: %w", err)
+	}
+	for i := 1; i < len(allocationTableSpecs); i++ {
+		source := allocationTableSpecs[i-1].table
+		target := allocationTableSpecs[i]
+		if err := rebuildAllocationRollupTable(ctx, db, source, target.table, target.intervalSec); err != nil {
+			return err
+		}
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO kline_meta(key, value) VALUES(?, '1')
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		allocationRollupMetaKey,
+	); err != nil {
+		return fmt.Errorf("保存 K 线聚合迁移状态失败: %w", err)
+	}
+	return nil
+}
+
+// rebuildAllocationRollupTable 按 (symbol, ts) 顺序流式读取源表并重建目标聚合表。
+func rebuildAllocationRollupTable(ctx context.Context, db *sql.DB, sourceTable, targetTable string, intervalSec int64) error {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`SELECT symbol, ts,
+		weight_open, weight_high, weight_low, weight_close,
+		value_open, value_high, value_low, value_close,
+		target_weight
+		FROM %s ORDER BY symbol, ts`, sourceTable))
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败: %w", sourceTable, err)
+	}
+	candles, err := aggregateAllocationRows(rows, intervalSec)
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("聚合 %s 到 %s 失败: %w", sourceTable, targetTable, err)
+	}
 	if len(candles) == 0 {
 		return nil
 	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("开始 K 线事务失败: %w", err)
+		return fmt.Errorf("开始回填聚合表事务失败: %w", err)
 	}
 	defer tx.Rollback()
+	if err := upsertAllocationCandlesInto(ctx, tx, targetTable, candles); err != nil {
+		return fmt.Errorf("写入聚合表 %s 失败: %w", targetTable, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交聚合表 %s 失败: %w", targetTable, err)
+	}
+	return nil
+}
 
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO allocation_candles(
-			symbol, ts,
-			weight_open, weight_high, weight_low, weight_close,
-			value_open, value_high, value_low, value_close,
-			target_weight
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(symbol, ts) DO UPDATE SET
-			weight_open = excluded.weight_open, weight_high = excluded.weight_high,
-			weight_low = excluded.weight_low, weight_close = excluded.weight_close,
-			value_open = excluded.value_open, value_high = excluded.value_high,
-			value_low = excluded.value_low, value_close = excluded.value_close,
-			target_weight = excluded.target_weight`,
-	)
+// aggregateAllocationRows 把按 (symbol, ts) 升序排列的源行聚合成目标周期 K 线。
+func aggregateAllocationRows(rows *sql.Rows, intervalSec int64) ([]AllocationCandle, error) {
+	var result []AllocationCandle
+	var current *AllocationCandle
+	for rows.Next() {
+		var c AllocationCandle
+		if err := rows.Scan(
+			&c.Symbol, &c.Ts,
+			&c.WeightOpen, &c.WeightHigh, &c.WeightLow, &c.WeightClose,
+			&c.ValueOpen, &c.ValueHigh, &c.ValueLow, &c.ValueClose,
+			&c.TargetWeight,
+		); err != nil {
+			return nil, err
+		}
+		bucket := (c.Ts / intervalSec) * intervalSec
+		if current == nil || current.Symbol != c.Symbol || current.Ts != bucket {
+			if current != nil {
+				result = append(result, *current)
+			}
+			current = &AllocationCandle{
+				Symbol:       c.Symbol,
+				Ts:           bucket,
+				WeightOpen:   c.WeightOpen,
+				WeightHigh:   c.WeightHigh,
+				WeightLow:    c.WeightLow,
+				WeightClose:  c.WeightClose,
+				ValueOpen:    c.ValueOpen,
+				ValueHigh:    c.ValueHigh,
+				ValueLow:     c.ValueLow,
+				ValueClose:   c.ValueClose,
+				TargetWeight: c.TargetWeight,
+			}
+			continue
+		}
+		if c.WeightHigh > current.WeightHigh {
+			current.WeightHigh = c.WeightHigh
+		}
+		if c.WeightLow < current.WeightLow {
+			current.WeightLow = c.WeightLow
+		}
+		if c.ValueHigh > current.ValueHigh {
+			current.ValueHigh = c.ValueHigh
+		}
+		if c.ValueLow < current.ValueLow {
+			current.ValueLow = c.ValueLow
+		}
+		current.WeightClose = c.WeightClose
+		current.ValueClose = c.ValueClose
+		current.TargetWeight = c.TargetWeight
+	}
+	if current != nil {
+		result = append(result, *current)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func upsertAllocationCandlesInto(ctx context.Context, tx *sql.Tx, table string, candles []AllocationCandle) error {
+	if len(candles) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`INSERT INTO %s(
+		symbol, ts,
+		weight_open, weight_high, weight_low, weight_close,
+		value_open, value_high, value_low, value_close,
+		target_weight
+	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(symbol, ts) DO UPDATE SET
+		weight_open = excluded.weight_open, weight_high = excluded.weight_high,
+		weight_low = excluded.weight_low, weight_close = excluded.weight_close,
+		value_open = excluded.value_open, value_high = excluded.value_high,
+		value_low = excluded.value_low, value_close = excluded.value_close,
+		target_weight = excluded.target_weight`, table))
 	if err != nil {
-		return fmt.Errorf("准备 K 线写入失败: %w", err)
+		return err
 	}
 	defer stmt.Close()
 
@@ -398,8 +589,73 @@ func (s *Store) UpsertAllocationCandles(ctx context.Context, candles []Allocatio
 			candle.ValueOpen, candle.ValueHigh, candle.ValueLow, candle.ValueClose,
 			candle.TargetWeight,
 		); err != nil {
-			return fmt.Errorf("写入 K 线失败: %w", err)
+			return err
 		}
+	}
+	return nil
+}
+
+// aggregateAllocationRollupsTx 按 1s→1m→15m→1h→4h→1d 链式更新受影响的聚合表。
+func aggregateAllocationRollupsTx(ctx context.Context, tx *sql.Tx, minTs, maxTs int64) error {
+	sourceTable := allocationCandles1s
+	startTs := minTs
+	endTs := maxTs + 1
+	for i := 1; i < len(allocationTableSpecs); i++ {
+		target := allocationTableSpecs[i]
+		bucketStart := (startTs / target.intervalSec) * target.intervalSec
+		bucketEnd := ((endTs + target.intervalSec - 1) / target.intervalSec) * target.intervalSec
+		if bucketEnd <= bucketStart {
+			break
+		}
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT symbol, ts,
+			weight_open, weight_high, weight_low, weight_close,
+			value_open, value_high, value_low, value_close,
+			target_weight
+			FROM %s WHERE ts >= ? AND ts < ? ORDER BY symbol, ts`, sourceTable), bucketStart, bucketEnd)
+		if err != nil {
+			return fmt.Errorf("读取 %s 聚合源数据失败: %w", sourceTable, err)
+		}
+		candles, err := aggregateAllocationRows(rows, target.intervalSec)
+		rows.Close()
+		if err != nil {
+			return fmt.Errorf("聚合 %s 到 %s 失败: %w", sourceTable, target.table, err)
+		}
+		if err := upsertAllocationCandlesInto(ctx, tx, target.table, candles); err != nil {
+			return fmt.Errorf("写入 %s 失败: %w", target.table, err)
+		}
+		sourceTable = target.table
+		startTs = bucketStart
+		endTs = bucketEnd
+	}
+	return nil
+}
+
+// UpsertAllocationCandles 批量写入或更新 1 秒组合快照 K 线, 并同步更新各级聚合表。
+func (s *Store) UpsertAllocationCandles(ctx context.Context, candles []AllocationCandle) error {
+	if len(candles) == 0 {
+		return nil
+	}
+	minTs, maxTs := candles[0].Ts, candles[0].Ts
+	for _, candle := range candles[1:] {
+		if candle.Ts < minTs {
+			minTs = candle.Ts
+		}
+		if candle.Ts > maxTs {
+			maxTs = candle.Ts
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("开始 K 线事务失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := upsertAllocationCandlesInto(ctx, tx, allocationCandles1s, candles); err != nil {
+		return fmt.Errorf("写入 1 秒 K 线失败: %w", err)
+	}
+	if err := aggregateAllocationRollupsTx(ctx, tx, minTs, maxTs); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交 K 线写入失败: %w", err)
@@ -407,28 +663,7 @@ func (s *Store) UpsertAllocationCandles(ctx context.Context, candles []Allocatio
 	return nil
 }
 
-// ListRecentAllocationCandles 返回指定 symbol 最近的 limit 根 1 秒 K 线, 按时间升序。
-func (s *Store) ListRecentAllocationCandles(ctx context.Context, symbol string, limit int) ([]AllocationCandle, error) {
-	if limit <= 0 {
-		return []AllocationCandle{}, nil
-	}
-
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT ts,
-		        weight_open, weight_high, weight_low, weight_close,
-		        value_open, value_high, value_low, value_close,
-		        target_weight
-		 FROM allocation_candles
-		 WHERE symbol = ?
-		 ORDER BY ts DESC
-		 LIMIT ?`,
-		symbol, limit,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("查询 K 线失败: %w", err)
-	}
-	defer rows.Close()
-
+func scanAllocationCandles(rows *sql.Rows, symbol string, limit int) ([]AllocationCandle, error) {
 	candles := make([]AllocationCandle, 0, limit)
 	for rows.Next() {
 		candle := AllocationCandle{Symbol: symbol}
@@ -438,83 +673,121 @@ func (s *Store) ListRecentAllocationCandles(ctx context.Context, symbol string, 
 			&candle.ValueOpen, &candle.ValueHigh, &candle.ValueLow, &candle.ValueClose,
 			&candle.TargetWeight,
 		); err != nil {
-			return nil, fmt.Errorf("读取 K 线失败: %w", err)
+			return nil, err
 		}
 		candles = append(candles, candle)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历 K 线失败: %w", err)
+		return nil, err
 	}
-
 	for i, j := 0, len(candles)-1; i < j; i, j = i+1, j-1 {
 		candles[i], candles[j] = candles[j], candles[i]
 	}
 	return candles, nil
 }
 
-// ListAggregatedAllocationCandles 按 intervalSec 秒桶聚合指定 symbol 最近的 limit 根 K 线, 按时间升序返回。
-// 每根 K 线的 open 取桶内最早一秒的 open, close 取最晚一秒的 close, high/low 取桶内极值。
+// ListRecentAllocationCandles 返回指定 symbol 最近的 limit 根 1 秒 K 线, 按时间升序。
+func (s *Store) ListRecentAllocationCandles(ctx context.Context, symbol string, limit int) ([]AllocationCandle, error) {
+	if limit <= 0 {
+		return []AllocationCandle{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		fmt.Sprintf(`SELECT ts,
+		        weight_open, weight_high, weight_low, weight_close,
+		        value_open, value_high, value_low, value_close,
+		        target_weight
+		 FROM %s
+		 WHERE symbol = ?
+		 ORDER BY ts DESC
+		 LIMIT ?`, allocationCandles1s),
+		symbol, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("查询 K 线失败: %w", err)
+	}
+	defer rows.Close()
+	candles, err := scanAllocationCandles(rows, symbol, limit)
+	if err != nil {
+		return nil, fmt.Errorf("读取 K 线失败: %w", err)
+	}
+	return candles, nil
+}
+
+func allocationTableForInterval(intervalSec int64) (string, bool) {
+	for _, spec := range allocationTableSpecs {
+		if spec.intervalSec == intervalSec {
+			return spec.table, true
+		}
+	}
+	return "", false
+}
+
+// ListAggregatedAllocationCandles 返回指定 symbol 最近的 limit 根指定周期 K 线, 按时间升序。
 func (s *Store) ListAggregatedAllocationCandles(ctx context.Context, symbol string, intervalSec, limit int) ([]AllocationCandle, error) {
-	if intervalSec <= 0 {
+	table, ok := allocationTableForInterval(int64(intervalSec))
+	if !ok {
 		return nil, fmt.Errorf("无效的 K 线周期: %d", intervalSec)
 	}
 	if limit <= 0 {
 		return []AllocationCandle{}, nil
 	}
-
-	rows, err := s.db.QueryContext(ctx, `
-		WITH grouped AS (
-			SELECT (ts / ?) * ? AS bucket,
-			       MIN(ts) AS first_ts,
-			       MAX(ts) AS last_ts,
-			       MAX(weight_high) AS weight_high,
-			       MIN(weight_low) AS weight_low,
-			       MAX(value_high) AS value_high,
-			       MIN(value_low) AS value_low
-			FROM allocation_candles
-			WHERE symbol = ?
-			GROUP BY bucket
-			ORDER BY bucket DESC
-			LIMIT ?
-		)
-		SELECT g.bucket,
-		       fo.weight_open, g.weight_high, g.weight_low, lc.weight_close,
-		       fo.value_open, g.value_high, g.value_low, lc.value_close,
-		       lc.target_weight
-		FROM grouped g
-		JOIN allocation_candles fo ON fo.symbol = ? AND fo.ts = g.first_ts
-		JOIN allocation_candles lc ON lc.symbol = ? AND lc.ts = g.last_ts
-		ORDER BY g.bucket ASC`,
-		intervalSec, intervalSec, symbol, limit, symbol, symbol,
+	rows, err := s.db.QueryContext(ctx,
+		fmt.Sprintf(`SELECT ts,
+		        weight_open, weight_high, weight_low, weight_close,
+		        value_open, value_high, value_low, value_close,
+		        target_weight
+		 FROM %s
+		 WHERE symbol = ?
+		 ORDER BY ts DESC
+		 LIMIT ?`, table),
+		symbol, limit,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("聚合查询 K 线失败: %w", err)
+		return nil, fmt.Errorf("查询聚合 K 线失败: %w", err)
 	}
 	defer rows.Close()
-
-	candles := make([]AllocationCandle, 0, limit)
-	for rows.Next() {
-		candle := AllocationCandle{Symbol: symbol}
-		if err := rows.Scan(
-			&candle.Ts,
-			&candle.WeightOpen, &candle.WeightHigh, &candle.WeightLow, &candle.WeightClose,
-			&candle.ValueOpen, &candle.ValueHigh, &candle.ValueLow, &candle.ValueClose,
-			&candle.TargetWeight,
-		); err != nil {
-			return nil, fmt.Errorf("读取聚合 K 线失败: %w", err)
-		}
-		candles = append(candles, candle)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历聚合 K 线失败: %w", err)
+	candles, err := scanAllocationCandles(rows, symbol, limit)
+	if err != nil {
+		return nil, fmt.Errorf("读取聚合 K 线失败: %w", err)
 	}
 	return candles, nil
 }
 
-// LatestAllocationCandleTs 返回 allocation_candles 中最新的秒级时间戳, 无数据时返回 0。
+// PruneAllocationCandles 按各周期保留时长清理过期 K 线数据。
+func (s *Store) PruneAllocationCandles(ctx context.Context, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("开始清理 K 线事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	for i, spec := range allocationTableSpecs {
+		if spec.retention <= 0 {
+			continue
+		}
+		// 清理边界对齐到上一级聚合周期, 保证边界附近仍保留完整源数据供聚合重算。
+		align := spec.intervalSec
+		if i+1 < len(allocationTableSpecs) {
+			align = allocationTableSpecs[i+1].intervalSec
+		}
+		cutoff := now.Add(-spec.retention).Unix()
+		cutoff = (cutoff / align) * align
+		if cutoff <= 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE ts < ?`, spec.table), cutoff); err != nil {
+			return fmt.Errorf("清理 %s 过期数据失败: %w", spec.table, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交 K 线清理失败: %w", err)
+	}
+	return nil
+}
+
+// LatestAllocationCandleTs 返回 1 秒表中最新的秒级时间戳, 无数据时返回 0。
 func (s *Store) LatestAllocationCandleTs(ctx context.Context) (int64, error) {
 	var ts sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(ts) FROM allocation_candles`).Scan(&ts); err != nil {
+	if err := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT MAX(ts) FROM %s`, allocationCandles1s)).Scan(&ts); err != nil {
 		return 0, fmt.Errorf("查询最新 K 线时间失败: %w", err)
 	}
 	if !ts.Valid {
